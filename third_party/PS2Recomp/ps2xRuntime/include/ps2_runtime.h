@@ -1,6 +1,8 @@
 #ifndef PS2_RUNTIME_H
 #define PS2_RUNTIME_H
 
+#define PS2_RUNTIME_HAS_EXTERNAL_WORKERS 1
+
 #include <cstring>
 #include <cstdint>
 #include <vector>
@@ -18,6 +20,8 @@
 #include <atomic>
 #include <array>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
 #include <filesystem>
 #include <iostream>
 #include <iomanip>
@@ -464,6 +468,48 @@ public:
     bool loadELF(const std::string &elfPath);
     void run();
 
+    // initialize/loadELF/run/destruction remain owner-serialized operations.
+    // Registration may race run/requestStop; it is either retained or refused.
+    // Register after initialize/loadELF and before run. Registrations retain the
+    // worker until runtime destruction; no external worker may outlive its RAM.
+    // Workers are one-shot: registering any worker disables initialize/loadELF
+    // resets, and a stopped/executed attached runtime cannot run again.
+    class ExternalWorker
+    {
+    public:
+        virtual ~ExternalWorker() = default;
+        // Signal only: nonblocking, idempotent, safe under concurrent calls.
+        // Must not join, enter guest execution, or call runtime teardown.
+        virtual void requestStop() noexcept = 0;
+        // Called without guest/registration/kernel-registry locks. Must be
+        // idempotent; true proves no worker I/O/callback can touch this runtime.
+        // Must not invoke runtime teardown or attempt to join its calling thread.
+        virtual bool join() noexcept = 0;
+    };
+    // Null, duplicate, late, or allocation-failed registration returns false.
+    // Accepted registrations are strongly retained; there is no unregister.
+    bool registerExternalWorker(std::shared_ptr<ExternalWorker> worker) noexcept;
+
+    // Explicit initialization transaction, not a PCM-use or worker-registration
+    // exemption. Keep this runtime alive through the token; release before run.
+    class PreRunSetupLease final
+    {
+    public:
+        PreRunSetupLease() noexcept = default;
+        PreRunSetupLease(PreRunSetupLease&& other) noexcept;
+        ~PreRunSetupLease();
+        PreRunSetupLease(const PreRunSetupLease&) = delete;
+        PreRunSetupLease& operator=(const PreRunSetupLease&) = delete;
+        PreRunSetupLease& operator=(PreRunSetupLease&&) = delete;
+        explicit operator bool() const noexcept { return m_runtime != nullptr; }
+    private:
+        friend class PS2Runtime;
+        explicit PreRunSetupLease(PS2Runtime* runtime) noexcept : m_runtime(runtime) {}
+        PS2Runtime* m_runtime = nullptr;
+    };
+    // Allocation-free; refuses sealed/stopped runtime. No mutex remains held.
+    PreRunSetupLease acquirePreRunSetup() noexcept;
+
     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
 
     class GuestExecutionScope
@@ -659,6 +705,9 @@ private:
     void reacquireGuestExecution(uint32_t depth);
 
     void HandleIntegerOverflow(R5900Context *ctx);
+    bool externalWorkerResetAllowed();
+    void beginExternalWorkerRun();
+    void joinExternalWorkersOrTerminate() noexcept;
 
     friend class GuestExecutionScope;
     friend class GuestExecutionReleaseScope;
@@ -697,6 +746,15 @@ private:
     std::vector<OverlaySlot> m_overlaySlots;
     const RecompiledFunction *findOverlayFunction(uint32_t address) const;
     std::atomic<bool> m_stopRequested{false};
+    using ExternalWorkerList = std::vector<std::shared_ptr<ExternalWorker>>;
+    std::mutex m_externalWorkersMutex;
+    // Mutated only while unsealed under the mutex. A sealed list is immutable,
+    // so signal/join can retain a snapshot without allocations or held locks.
+    std::shared_ptr<ExternalWorkerList> m_externalWorkers;
+    bool m_externalWorkersSealed = false;
+    std::condition_variable m_preRunSetupChanged;
+    size_t m_preRunSetupCount = 0;
+    void releasePreRunSetup() noexcept;
 
     // TODO remove this later
     std::atomic<uint32_t> m_debugPc{0};

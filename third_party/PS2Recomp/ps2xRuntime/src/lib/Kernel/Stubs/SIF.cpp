@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "SIF.h"
 #include "../Syscalls/RPC.h"
+#include "../Syscalls/Helpers/CriAudioBackend.h"
+#include "../Syscalls/Helpers/CriAudioRamCapture.h"
 
 #include <map>
 
@@ -412,7 +414,9 @@ namespace ps2_stubs
 
     void sceSifGetOtherData(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)runtime;
+        auto audio=ps2_cri_audio::acquireSoundControlCall(runtime);
+        if(!audio||(audio.native()&&(!runtime||rdram!=runtime->memory().getRDRAM()))){setReturnS32(ctx,-1);return;}
+        ps2_cri_audio::SoundCallScope scope(audio);
 
         const uint32_t rdAddr = getRegU32(ctx, 4);
         const uint32_t srcAddr = getRegU32(ctx, 5);
@@ -439,7 +443,25 @@ namespace ps2_stubs
             return;
         }
 
-        ps2_syscalls::prepareSoundDriverStatusTransfer(rdram, srcAddr, size);
+        if(audio.native()&&ps2_cri_audio::nativeSoundRamSelectedV1()){
+            bool valid=false;
+            if(ps2_syscalls::describeSoundDriverIopTransfer(runtime,srcAddr,size,valid)){
+                using namespace ps2_cri_audio;
+                NativeSoundRamCallV1 capture(audio,runtime,rdram,NativeSoundRamUseV1::status_transfer);
+                if(!valid){capture.reject(NativeSoundRamStageV1::read,BankStatusV2::invalid_input);setReturnS32(ctx,-1);return;}
+                if(!capture||!ps2_syscalls::prepareSoundDriverStatusTransferCaptured(srcAddr,size,runtime,capture)||
+                    capture.forward(NativeSoundRamSpaceV1::iop,srcAddr,NativeSoundRamSpaceV1::ee,dstAddr,size)!=BankStatusV2::ok){setReturnS32(ctx,-1);return;}
+                const NativeSoundRamWriteV1 writes[]{
+                    {NativeSoundRamSpaceV1::ee,rdAddr+0x10u,{reinterpret_cast<const uint8_t*>(&srcAddr),4}},
+                    {NativeSoundRamSpaceV1::ee,rdAddr+0x14u,{reinterpret_cast<const uint8_t*>(&dstAddr),4}},
+                    {NativeSoundRamSpaceV1::ee,rdAddr+0x18u,{reinterpret_cast<const uint8_t*>(&size),4}}};
+                if(capture.write(writes,NativeSoundRamControlV1::receive_descriptor)!=BankStatusV2::ok){setReturnS32(ctx,-1);return;}
+                ps2_syscalls::finalizeSoundDriverStatusTransfer(rdram,srcAddr,dstAddr,size);
+                setReturnS32(ctx,0);return;
+            }
+        }
+
+        ps2_syscalls::prepareSoundDriverStatusTransfer(rdram, srcAddr, size,runtime,audio);
 
         uint8_t *iopSource = nullptr;
         const bool soundSource = ps2_syscalls::resolveSoundDriverIopTransfer(runtime, srcAddr, size, iopSource);

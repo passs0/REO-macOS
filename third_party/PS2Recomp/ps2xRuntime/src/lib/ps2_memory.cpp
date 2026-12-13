@@ -95,7 +95,15 @@ bool active(PS2Memory& memory){return bool(find(memory));}
 bool enqueue(PS2Memory& memory,std::function<void()> call,size_t bytes) {
     if(onWorker(memory))return false;const auto state=find(memory);return state&&state->append(std::move(call),bytes);
 }
+// REO_VIF1_EARLY_PUBLISH=1 (experiment): publish the DMA completion as soon as the owned
+// transfer copy is queued instead of after the worker processed it, so the game can build
+// its next frame while VU1 still works on the current one (as PS2 DMA overlaps the EE).
+bool earlyPublication() noexcept {
+    static const bool value=[]{const char* v=std::getenv("REO_VIF1_EARLY_PUBLISH");return v&&v[0]=='1'&&!v[1];}();
+    return value;
+}
 bool deferPublication(PS2Memory& memory,std::function<void()> call) {
+    if(earlyPublication())return false;
     if(onWorker(memory))return false;const auto state=find(memory);return state&&state->append(std::move(call),0,true);
 }
 bool queueRegisterWrite(PS2Memory& memory,uint32_t address,uint32_t value) {

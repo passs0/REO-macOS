@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 enum class GifPathId : uint8_t
@@ -37,6 +38,9 @@ public:
 private:
     ProcessPacketFn m_processFn;
     std::vector<GifArbiterPacket> m_queue;
+    // The async VIF1 worker drains PATH1 output while the EE thread can submit PATH2/3
+    // (movies, REO_VIF1_EARLY_PUBLISH). Recursive: processing a packet may submit again.
+    std::recursive_mutex m_mutex;
 
     static bool isImagePacket(const uint8_t *data, uint32_t sizeBytes);
     static uint8_t pathPriority(GifPathId id);

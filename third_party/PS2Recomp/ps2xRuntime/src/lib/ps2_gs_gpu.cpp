@@ -12,6 +12,8 @@ uint32_t ps2IoRegLockDepth() noexcept;
 bool ps2VifKickVuProfileActive() noexcept;
 void ps2VifKickStageRecord(unsigned,uint64_t,uint64_t,uint64_t) noexcept;
 #include "gs_backend_route.h"
+#include "gs_sound_ram_profile.h"
+#include "ps2_runtime.h"
 #include "gpu_display_transport.h"
 #include "gs_priv_atomic.h"
 #include "runtime/ps2_gs_gpu.h"
@@ -607,14 +609,52 @@ namespace
         return on;
     }
 
+    // REO_DISPLAY_RATE=N (61..360): the GS worker, which owns the backend route, presents the
+    // last displayed image again between queue items on a fixed grid of display intervals.
+    // Slots within half an interval of a scanout capture are skipped, so presents total about
+    // N per second. Repeats only re-show the last image (the presenter camera-warps them).
+    std::chrono::microseconds displayRepeatInterval()
+    {
+        static const std::chrono::microseconds interval = [] {
+            const char* v = std::getenv("REO_DISPLAY_RATE");
+            const int rate = v ? std::atoi(v) : 0;
+            return std::chrono::microseconds(rate > 60 && rate <= 360 ? 1000000 / rate : 0);
+        }();
+        return interval;
+    }
+    std::chrono::steady_clock::time_point g_nextRepeat{}, g_lastCapture{};
+    std::atomic<uint64_t> g_displayRepeats{0};
+    void presentRepeatIfDue()
+    {
+        const auto interval = displayRepeatInterval();
+        if (interval.count() == 0 || !gs_backend_bridge::active()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (g_nextRepeat.time_since_epoch().count() == 0 || g_nextRepeat < now - interval) g_nextRepeat = now + interval;
+        if (now < g_nextRepeat) return;
+        g_nextRepeat += interval;
+        if (now - g_lastCapture < interval / 2) return;
+        bool presented = false;
+        try { if (g_backendRoute.presentRepeat(presented) && presented) g_displayRepeats.fetch_add(1, std::memory_order_relaxed); }
+        catch (...) {}  // a failed backend is reported by its regular path
+    }
+
     void gsWorkerMain(GS *gs)
     {
         t_isGsWorker = true;
         for (;;)
         {
+            presentRepeatIfDue();
             GsQueueItem item;
             {
                 std::unique_lock<std::mutex> lock(g_gsAsync.m);
+                if (displayRepeatInterval().count()) {
+                    // Wake for the next repeat slot even when no GS work arrives.
+                    while (!g_gsAsync.stopping && g_gsAsync.queue.empty()) {
+                        if (g_gsAsync.work.wait_until(lock, g_nextRepeat) == std::cv_status::timeout) {
+                            lock.unlock(); presentRepeatIfDue(); lock.lock();
+                        }
+                    }
+                } else
                 g_gsAsync.work.wait(lock, [] { return g_gsAsync.stopping || !g_gsAsync.queue.empty(); });
                 if (g_gsAsync.stopping) break;
                 item = std::move(g_gsAsync.queue.front());
@@ -644,6 +684,7 @@ namespace
                         // Still retire the queue marker below; obsolete scanout never reaches GPU/front state.
                     } else {
                         gs_backend_bridge::Frame gpu;
+                        g_lastCapture = std::chrono::steady_clock::now();
                         g_backendRoute.capture({item.display.registers, item.display.tick, item.epoch, g_gpuPresentDiagnostic.exchange(false,std::memory_order_acq_rel)}, gpu);
                         // Empty captures deliberately retire a stale progressive marker.
                         // Keep the previous immutable picture; drawing and marker
@@ -1576,6 +1617,10 @@ void ps2GsRequestWorkerStop()
 
 void ps2GsJoinWorker()
 {
+    // Audio external-worker drain must release its selection before GS join.
+    // Never stop a working owner and then discover a retained backing lease.
+    auto profileControl=gs_backend_bridge::acquireGlobalGsControlV1();
+    if(profileControl.status!=gs_backend_bridge::SoundRamProfileStatusV1::ok)std::terminate();
     ps2GsRequestWorkerStop();
     if (t_isGsWorker) return; // Joining is owned by the host shutdown coordinator.
     std::lock_guard<std::mutex> joinLock(g_gsJoinMutex);
@@ -1588,7 +1633,7 @@ void ps2GsJoinWorker()
     // Publication is metadata-only in native mode, but clear it before closing
     // the backend owner so no stale epoch/source survives device teardown.
     { std::lock_guard<std::mutex> publishedLock(g_publishedDisplayMutex); g_publishedDisplay.reset(); }
-    g_backendRoute.stop();
+    if(g_backendRoute.tryStopV1()!=gs_backend_bridge::SoundRamProfileStatusV1::ok)std::terminate();
     {
         std::lock_guard<std::mutex> lock(g_gsAsync.m);
         g_gsInstance = nullptr;
@@ -1626,6 +1671,8 @@ void ps2GsTriangleBatchBarrier(GS*);
 
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
+    auto profileControl=gs_backend_bridge::acquireGlobalGsControlV1();
+    if(profileControl.status!=gs_backend_bridge::SoundRamProfileStatusV1::ok)throw std::logic_error("GS init refused by retained sound selection/control");
     // A new session cannot reuse a detached worker still bound to old RAM.
     ps2GsJoinWorker();
     ps2GsSetDispatchTestGate(false);
@@ -1668,8 +1715,8 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     const char* legacy = std::getenv("REO_GFX");
     const bool bridgeSelected = legacy && std::string(legacy) == "bridge";
     std::string reason;
-    g_backendRoute.start(gpuRequested && gsThreadEnabled() && !bridgeSelected ? gs_backend_bridge::Choice::Parallel : gs_backend_bridge::Choice::Software,
-                         initial, gs_backend_bridge::registeredFactory(), reason);
+    g_backendRoute.startRegisteredV1(gpuRequested && gsThreadEnabled() && !bridgeSelected ? gs_backend_bridge::Choice::Parallel : gs_backend_bridge::Choice::Software,
+                         initial, gs_backend_bridge::registeredFactoryV1(), reason);
     if (gpuRequested && !gsThreadEnabled()) reason = "GPU routing requires REO_GS_THREAD=1";
     if (gpuRequested && bridgeSelected) reason = "GPU routing cannot coexist with REO_GFX=bridge";
     std::fprintf(stderr, "[GS-BACKEND] requested=%s selected=%s reason=%s\n",
@@ -2497,6 +2544,18 @@ const char* ps2GsBackendFailureMessage() { return g_gsBackendFailureText; }
 uint64_t ps2GsCopiedFrameTick() { return t_copiedFrameTick; }
 // Blocks until a snapshot newer than `seenSeq` exists or `timeoutMs` passes (D44); waking on
 // a condition variable avoids the coarse Windows sleep granularity that made presents jitter.
+// REO_DISPLAY_RATE: one extra present of the last displayed image between guest vblanks.
+uint64_t ps2GsDisplayRepeats() { return g_displayRepeats.load(std::memory_order_relaxed); }
+
+bool ps2GsPresentRepeat()
+{
+    bool presented = false;
+    if (ps2GsWorkerStopRequested()) return false;
+    try { if (!g_backendRoute.presentRepeat(presented)) return false; }
+    catch (...) { return false; }  // a failed backend is reported by its regular path
+    return presented;
+}
+
 uint64_t ps2GsWaitVblank(uint64_t seenSeq, int timeoutMs)
 {
     std::unique_lock<std::mutex> lock(g_vblankWaitMutex);
@@ -3958,6 +4017,43 @@ void gsBackendReset()
     gsBackendControl([] { g_backendRoute.residentPrepareGsReset(gsPrivCurrentEpoch());g_backendRoute.reset(); });
 }
 }
+namespace gs_backend_bridge {
+SoundRamProfileResultV1 acquireSoundRamProfileBeforeRunV1(PS2Runtime& runtime) noexcept {
+    try {
+        auto setup=runtime.acquirePreRunSetup();
+        if(!setup||ps2ActualGuestExecutionDepth(&runtime)!=0u||ps2IoRegLockDepth()!=0u)
+            return {SoundRamProfileStatusV1::unavailable,{}};
+        auto control=acquireGlobalGsControlV1();
+        if(control.status!=SoundRamProfileStatusV1::ok)return {control.status,{}};
+        const auto permit=control.control.profilePermitV1();
+        if(!permit)return {SoundRamProfileStatusV1::busy,{}};
+        const auto identity=SoundRamProfileIdentityV1{&runtime,runtime.memory().getRDRAM(),runtime.memory().getIOPRAM(),runtime.memory().getGSVRAM(),&runtime.gs()};
+        if(!identity.ee||!identity.iop||!identity.vram||ps2RamBackingBytes!=PS2_RAM_SIZE||g_gsInstance!=identity.gs)
+            return {SoundRamProfileStatusV1::foreign_runtime,{}};
+        struct Reply {std::mutex mutex;bool cancelled{};SoundRamProfileResultV1 result;};
+        auto result=std::make_shared<Reply>();
+        // Owned result survives a cancelled waiter. No raw Runtime access on
+        // the queued owner; a late cancelled reply releases its temporary pin
+        // before actual GS worker join, never after caller storage destruction.
+        bool complete=false;
+        try{complete=gsBackendControl([result,identity,permit]{
+            // Cancellation handshake is metadata-only. The probe is pure,
+            // bounded, allocation-free, and Route uses try_lock, never GPU work.
+            std::lock_guard lock(result->mutex);if(result->cancelled)return;
+            if(g_gsInstance!=identity.gs||ps2GsWorkerStopRequested())return;
+            result->result=g_backendRoute.acquireProfileV1(identity,permit);
+        });}catch(...){complete=false;}
+        if(!complete){
+            SoundRamSelectionLeaseV1 abandoned;
+            {std::lock_guard lock(result->mutex);result->cancelled=true;abandoned=std::move(result->result.lease);}
+            return {SoundRamProfileStatusV1::unavailable,{}};
+        }
+        return std::move(result->result);
+    }catch(const std::bad_alloc&){return {SoundRamProfileStatusV1::allocation_failed,{}};}
+    catch(...){return {SoundRamProfileStatusV1::unavailable,{}};}
+}
+} // namespace gs_backend_bridge
+
 namespace gs_backend_bridge {
 uint64_t debugControlQueuedCount()
 {

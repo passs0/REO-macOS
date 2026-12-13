@@ -15,6 +15,7 @@
 #include "gs_priv_atomic.h"
 #include "gpu_display_transport.h"
 #include "ps2_runtime.h"
+#include "gs_sound_ram_profile.h"
 #include "ps2_debug_panel.h"
 #include "Kernel/Syscalls/Interrupt.h"
 #include "Kernel/Syscalls/Helpers/CriAudio.h"
@@ -77,6 +78,8 @@ static void reoMacNativeFullscreen()
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <exception>
+#include <stdexcept>
 #include <unordered_map>
 #include <sstream>
 #include "source_instruction_access.hpp"
@@ -156,6 +159,7 @@ extern std::atomic<uint64_t> g_dbgSpritePx[6];
 uint64_t ps2GsVblankSeq(); // ps2_gs_gpu.cpp: vblank display snapshots taken (D40)
 uint64_t ps2GsCopiedFrameTick(); // Tick belonging to the immutable pixels copied on this host thread.
 uint64_t ps2GsWaitVblank(uint64_t seenSeq, int timeoutMs); // ps2_gs_gpu.cpp (D44)
+uint64_t ps2GsDisplayRepeats(); // ps2_gs_gpu.cpp: REO_DISPLAY_RATE in-between presents
 void ps2GsRequestWorkerStop(); // Shutdown signal only; safe from guest/IRQ code.
 bool ps2GsBackendFailureActive();       // ps2_gs_gpu.cpp: first graphics backend error latched.
 const char* ps2GsBackendFailureMessage(); // Into the latched first-error text; "" when none.
@@ -1102,6 +1106,14 @@ PS2Runtime::PS2Runtime()
 
 PS2Runtime::~PS2Runtime()
 {
+    // Keep this outside the legacy cleanup catch: failed stopping/joining is
+    // fail-closed, never permission to destroy memory still owned by a worker.
+    if (!externalWorkerResetAllowed())
+    {
+        try { requestStop(); }
+        catch (...) { std::terminate(); }
+        joinExternalWorkersOrTerminate();
+    }
     try
     {
         requestStop();
@@ -1313,6 +1325,11 @@ void PS2Runtime::replayResidentLaunch(const reo_resident_live::RetainedLaunchFai
 
 bool PS2Runtime::initialize(const char *title, size_t ramBackingBytes)
 {
+    // The SDK has one process GS/backing geometry. A foreign initializer must
+    // not replace global RAM geometry before it reaches GS::init's guard.
+    auto profileControl=gs_backend_bridge::acquireGlobalGsControlV1();
+    if(profileControl.status!=gs_backend_bridge::SoundRamProfileStatusV1::ok)return false;
+    if (!externalWorkerResetAllowed()) return false;
     try
     {
         if (!m_memory.initialize(ramBackingBytes))
@@ -1394,6 +1411,7 @@ bool PS2Runtime::initialize(const char *title, size_t ramBackingBytes)
 
 bool PS2Runtime::loadELF(const std::string &elfPath)
 {
+    if (!externalWorkerResetAllowed()) return false;
     configureIoPathsFromElf(elfPath);
 
     std::ifstream file(elfPath, std::ios::binary);
@@ -3133,10 +3151,105 @@ void PS2Runtime::Store128From(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr,
     }
 }
 
+bool PS2Runtime::registerExternalWorker(std::shared_ptr<ExternalWorker> worker) noexcept
+{
+    if (!worker) return false;
+    try
+    {
+        std::lock_guard<std::mutex> lock(m_externalWorkersMutex);
+        if (m_externalWorkersSealed || m_stopRequested.load(std::memory_order_acquire))
+            return false;
+        if (!m_externalWorkers) m_externalWorkers = std::make_shared<ExternalWorkerList>();
+        for (const auto &existing : *m_externalWorkers)
+            if (existing.get() == worker.get()) return false;
+        m_externalWorkers->push_back(std::move(worker));
+        return true;
+    }
+    catch (...) { return false; }
+}
+
+PS2Runtime::PreRunSetupLease::PreRunSetupLease(PreRunSetupLease&& other) noexcept
+    : m_runtime(other.m_runtime)
+{
+    other.m_runtime = nullptr;
+}
+
+PS2Runtime::PreRunSetupLease::~PreRunSetupLease()
+{
+    if (m_runtime) m_runtime->releasePreRunSetup();
+}
+
+PS2Runtime::PreRunSetupLease PS2Runtime::acquirePreRunSetup() noexcept
+{
+    std::lock_guard<std::mutex> lock(m_externalWorkersMutex);
+    if (m_externalWorkersSealed || m_stopRequested.load(std::memory_order_acquire) ||
+        m_preRunSetupCount == size_t(-1)) return {};
+    ++m_preRunSetupCount;
+    return PreRunSetupLease(this);
+}
+
+void PS2Runtime::releasePreRunSetup() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(m_externalWorkersMutex);
+        --m_preRunSetupCount;
+    }
+    m_preRunSetupChanged.notify_all();
+}
+
+bool PS2Runtime::externalWorkerResetAllowed()
+{
+    std::lock_guard<std::mutex> lock(m_externalWorkersMutex);
+    return m_preRunSetupCount == 0 && (!m_externalWorkers || m_externalWorkers->empty());
+}
+
+void PS2Runtime::beginExternalWorkerRun()
+{
+    std::unique_lock<std::mutex> lock(m_externalWorkersMutex);
+    // A setup token holds no mutex across initialization hooks. Wait here,
+    // releasing the registration mutex, before any run can seal publication.
+    m_preRunSetupChanged.wait(lock, [this] { return m_preRunSetupCount == 0; });
+    if (m_externalWorkersSealed && m_externalWorkers && !m_externalWorkers->empty())
+        throw std::logic_error("An attached external worker runtime cannot restart");
+    m_externalWorkersSealed = true;
+    // Serialized with requestStop: never reset a worker's stop after it has
+    // been signalled. No-worker runtimes retain their existing restart behavior.
+    m_stopRequested.store(false, std::memory_order_relaxed);
+}
+
+void PS2Runtime::joinExternalWorkersOrTerminate() noexcept
+{
+    try
+    {
+        std::shared_ptr<const ExternalWorkerList> workers;
+        {
+            std::lock_guard<std::mutex> lock(m_externalWorkersMutex);
+            m_externalWorkersSealed = true;
+            workers = m_externalWorkers;
+        }
+        if (!workers || workers->empty()) return;
+        if (ps2ActualGuestExecutionDepth(this) != 0u) std::terminate();
+        // A concurrent requestStop may still be signalling its snapshot. Stop
+        // methods are idempotent/concurrent-safe, so join never waits for an
+        // unsignalled worker and no registry lock is held across user code.
+        for (const auto &worker : *workers) worker->requestStop();
+        for (const auto &worker : *workers)
+            if (!worker->join()) std::terminate();
+    }
+    catch (...) { std::terminate(); }
+}
+
 void PS2Runtime::requestStop()
 {
-    if (m_stopRequested.exchange(true, std::memory_order_acq_rel))
-        return;
+    std::shared_ptr<const ExternalWorkerList> workers;
+    {
+        std::lock_guard<std::mutex> lock(m_externalWorkersMutex);
+        if (m_stopRequested.exchange(true, std::memory_order_acq_rel)) return;
+        m_externalWorkersSealed = true;
+        workers = m_externalWorkers;
+    }
+    if (workers)
+        for (const auto &worker : *workers) worker->requestStop();
     ps2_sched::g_shutdown.store(true, std::memory_order_release);
     ps2_sched::notifyAll();
     // Cancel GS waits before waking guest scopes that need the CPU to unwind.
@@ -3157,11 +3270,28 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 
 void PS2Runtime::run()
 {
-    m_stopRequested.store(false, std::memory_order_relaxed);
+    beginExternalWorkerRun();
+    // Early setup failures must still stop/join external runtime owners. The
+    // separate game-thread guard below is declared after its captured locals.
+    struct ExternalWorkerRunUnwind
+    {
+        PS2Runtime &runtime;
+        int exceptions = std::uncaught_exceptions();
+        ~ExternalWorkerRunUnwind() noexcept
+        {
+            if (std::uncaught_exceptions() <= exceptions) return;
+            try
+            {
+                runtime.requestStop();
+                runtime.joinExternalWorkersOrTerminate();
+            }
+            catch (...) { std::terminate(); }
+        }
+    } externalWorkerRunUnwind{*this};
     ps2_sched::g_shutdown.store(false, std::memory_order_release);
     ps2_syscalls::prepareRuntimeWorkers();
     ps2_stubs::resetSifState();
-    ps2_syscalls::resetSoundDriverRpcState();
+    ps2_syscalls::resetSoundDriverRpcState(this);
     ps2_stubs::resetAudioStubState();
     ps2_stubs::resetGsSyncVCallbackState();
     ps2_stubs::resetMpegStubState();
@@ -3201,6 +3331,7 @@ void PS2Runtime::run()
     // target publish for a visible window). Guest updates are measured by the
     // [perf] vsync/snapshot counters, never inferred from the present rate.
     uint64_t presentAttempts = 0;
+    // REO_DISPLAY_RATE: in-between presents are issued by the GS worker (ps2_gs_gpu.cpp).
     uint64_t presentSuccesses = 0;
     std::function<void(bool)> presentFrame = [&](bool modal)
     {
@@ -3275,6 +3406,11 @@ void PS2Runtime::run()
         }
     };
     static std::function<void(bool)> *s_presentFrame = nullptr;
+    struct PresentFrameLifetime
+    {
+        std::function<void(bool)> *&target;
+        ~PresentFrameLifetime() noexcept { target = nullptr; }
+    } presentFrameLifetime{s_presentFrame};
     s_presentFrame = &presentFrame;
     if (!reoHeadless)
         ps2InstallModalRender(GetWindowHandle(), []() {
@@ -3288,7 +3424,27 @@ void PS2Runtime::run()
     g_activeThreads.store(1, std::memory_order_relaxed);
     std::atomic<bool> gameThreadFinished{false};
 
-    std::thread gameThread([&]()
+    std::thread gameThread;
+    // All lambda captures (including gameThreadFinished/presentation state)
+    // precede this guard and therefore remain alive until its join completes.
+    struct GameThreadRunUnwind
+    {
+        PS2Runtime &runtime;
+        std::thread &game;
+        int exceptions = std::uncaught_exceptions();
+        ~GameThreadRunUnwind() noexcept
+        {
+            if (std::uncaught_exceptions() <= exceptions) return;
+            try
+            {
+                runtime.requestStop();
+                runtime.joinExternalWorkersOrTerminate();
+                if (game.joinable()) game.join();
+            }
+            catch (...) { std::terminate(); }
+        }
+    } gameThreadRunUnwind{*this, gameThread};
+    gameThread = std::thread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
         try
@@ -3472,6 +3628,7 @@ void PS2Runtime::run()
                               << " vsync=" << vsyncNow << "(+" << (vsyncNow - s_lastVsync) << ")"
                               << " snap=" << snapNow << "(+" << (snapNow - s_lastSnap) << ")"
                               << " presentTry=+" << (presentAttempts - s_lastAttempt)
+                              << " repeats=" << ps2GsDisplayRepeats()
                               << " presentOk=+" << (presentSuccesses - s_lastPresent)
                               << " csc=" << (csc - s_lastCsc) << " bdec=" << (bdec - s_lastBdec) << " own/wait ms:";
                     for (int t : {1, 5, 6, 7})
@@ -3613,6 +3770,7 @@ void PS2Runtime::run()
         std::cerr << "[run] guest workers still stopping; preserving runtime until joined" << std::endl;
     ps2_syscalls::joinInterruptWorker();
     ps2_syscalls::joinAllGuestHostThreads();
+    joinExternalWorkersOrTerminate();
     reo_async_vif::shutdown(m_memory);
     ps2GsJoinWorker();
     ps2GsJoinRasterWorkers();

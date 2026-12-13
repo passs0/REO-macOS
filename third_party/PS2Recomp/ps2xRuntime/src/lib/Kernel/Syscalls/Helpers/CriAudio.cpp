@@ -1,6 +1,8 @@
 #include "../../../vblank_music_diag.h"
 #include "CriAudio.h"
+#include "CriAudioDispatch.h"
 #include "ReoSoundBanks.h"
+#include "ReoSoundBanksLegacy.h"
 #include "ps2_host_backend.h"
 #include <algorithm>
 #include <chrono>
@@ -10,6 +12,7 @@
 #include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 // Private diagnostic bridge; no runtime header or public layout changes.
 namespace ps2_reo_sound { void reportAudioPaths(); }
@@ -20,6 +23,194 @@ void reoAudioPoll();
 float reoAudioStreamGain(uint32_t handle);
 
 namespace ps2_cri_audio {
+bool nativeSoundRamSelectedV1() noexcept {
+    return backend_detail::registry.ram_capture.load(std::memory_order_acquire);
+}
+NativeSoundRamCallV1::NativeSoundRamCallV1(const SoundCall& call,PS2Runtime* runtime,std::uint8_t* ram,NativeSoundRamUseV1 use)noexcept
+    :call_(&call),binding_(call.binding_),selected_(binding_&&binding_->ram_capture.abi_version!=0) {
+    if(!selected_){status_=call.status()==BankStatusV2::ok?BankStatusV2::unsupported:call.status();return;}
+    if(!call.admitted_||call.status()!=BankStatusV2::ok||!runtime||binding_->runtime!=runtime||ram!=runtime->memory().getRDRAM()){
+        status_=BankStatusV2::foreign_runtime;return;
+    }
+    begun_=true;SoundCallScope scope(call);
+    auto& api=binding_->ram_capture;
+    finish(NativeSoundRamStageV1::begin,api.begin(binding_->registration.owner.get(),call,runtime,ram,use,token_));
+}
+NativeSoundRamCallV1::~NativeSoundRamCallV1(){
+    if(begun_){SoundCallScope scope(*call_);binding_->ram_capture.end(binding_->registration.owner.get(),*call_,token_);}
+}
+BankStatusV2 NativeSoundRamCallV1::finish(NativeSoundRamStageV1 stage,BankStatusV2 result)noexcept {
+    status_=result;
+    if(result!=BankStatusV2::ok&&begun_){SoundCallScope scope(*call_);binding_->ram_capture.report(binding_->registration.owner.get(),*call_,token_,{stage,result});}
+    return result;
+}
+BankStatusV2 NativeSoundRamCallV1::read(std::span<const NativeSoundRamReadV1> reads)noexcept {
+    if(status_!=BankStatusV2::ok)return status_;SoundCallScope scope(*call_);
+    return finish(NativeSoundRamStageV1::read,binding_->ram_capture.read_batch(binding_->registration.owner.get(),*call_,token_,reads));
+}
+BankStatusV2 NativeSoundRamCallV1::control(std::span<const NativeSoundRamControlOpV1> ops,NativeSoundRamControlV1 kind)noexcept {
+    if(status_!=BankStatusV2::ok)return status_;SoundCallScope scope(*call_);
+    return finish(NativeSoundRamStageV1::control,binding_->ram_capture.control_batch(binding_->registration.owner.get(),*call_,token_,kind,ops));
+}
+BankStatusV2 NativeSoundRamCallV1::write(std::span<const NativeSoundRamWriteV1> writes,NativeSoundRamControlV1 kind)noexcept {
+    if(writes.size()>16)return finish(NativeSoundRamStageV1::control,BankStatusV2::capacity);
+    NativeSoundRamControlOpV1 ops[16]{};std::size_t n=0;
+    for(const auto& w:writes)ops[n++]={NativeSoundRamControlKindV1::write,w.space,w.address,w.source,w.source.size()};
+    return control({ops,n},kind);
+}
+BankStatusV2 NativeSoundRamCallV1::zero(NativeSoundRamSpaceV1 space,std::uint32_t at,std::size_t n,NativeSoundRamControlV1 kind)noexcept {
+    NativeSoundRamControlOpV1 op{NativeSoundRamControlKindV1::zero,space,at,{},n};return control({&op,1},kind);
+}
+BankStatusV2 NativeSoundRamCallV1::forward(NativeSoundRamSpaceV1 srcSpace,std::uint32_t src,NativeSoundRamSpaceV1 dstSpace,std::uint32_t dst,std::size_t n)noexcept {
+    if(status_!=BankStatusV2::ok)return status_;SoundCallScope scope(*call_);
+    // Call sites preserve their own source limits: RPC clamps to1MiB, while
+    // qualified IOP status transfers retain their original full transfer size.
+    return finish(NativeSoundRamStageV1::transport,binding_->ram_capture.copy_forward(binding_->registration.owner.get(),*call_,token_,srcSpace,src,dstSpace,dst,n));
+}
+BankStatusV2 NativeSoundRamCallV1::snapshot(std::uint32_t at,std::size_t n,NativeSoundRamPacketV1& out)noexcept {
+    if(status_!=BankStatusV2::ok)return status_;
+    if(n>binding_->ram_capture.max_packet_bytes)return finish(NativeSoundRamStageV1::snapshot,BankStatusV2::capacity);
+    SoundCallScope scope(*call_);NativeSoundRamPacketV1 staged;
+    auto status=binding_->ram_capture.snapshot_packet(binding_->registration.owner.get(),*call_,token_,at,n,staged);
+    if(status==BankStatusV2::ok&&(staged.bytes!=n||(n&&!staged.data)))status=BankStatusV2::invalid_input;
+    if(status==BankStatusV2::ok)out=staged;return finish(NativeSoundRamStageV1::snapshot,status);
+}
+BankStatusV2 NativeSoundRamCallV1::log(NativeSoundRamPacketV1 packet)noexcept {
+    if(status_!=BankStatusV2::ok)return status_;SoundCallScope scope(*call_);
+    auto result=binding_->ram_capture.log_owned_packet(binding_->registration.owner.get(),*call_,token_,packet);
+    // Diagnostic failure never turns a captured valid packet into gameplay
+    // failure. Report it explicitly, without claiming an export was saved.
+    if(result!=BankStatusV2::ok)binding_->ram_capture.report(binding_->registration.owner.get(),*call_,token_,{NativeSoundRamStageV1::log,result});
+    return result;
+}
+
+namespace {void resetLegacyState();}
+SoundCall::SoundCall(SoundCall&& other) noexcept
+    :binding_(std::move(other.binding_)),status_(other.status_),legacy_(other.legacy_),admitted_(std::exchange(other.admitted_,false)),setup_(std::exchange(other.setup_,false)),control_(std::exchange(other.control_,false)) {
+    other.status_=BankStatusV2::closed;other.legacy_=false;
+}
+SoundCall& SoundCall::operator=(SoundCall&& other) noexcept {
+    if(this!=&other){release();binding_=std::move(other.binding_);status_=other.status_;legacy_=other.legacy_;admitted_=std::exchange(other.admitted_,false);setup_=std::exchange(other.setup_,false);control_=std::exchange(other.control_,false);other.status_=BankStatusV2::closed;other.legacy_=false;}return *this;
+}
+void SoundCall::release() noexcept {
+    if(admitted_)binding_->release();
+    if(control_){std::lock_guard<std::mutex> lock(backend_detail::registry.mutex);--backend_detail::registry.controls;}
+    admitted_=control_=false;binding_.reset();status_=BankStatusV2::closed;legacy_=setup_=false;
+}
+SoundCall::~SoundCall(){release();}
+SoundCallScope::SoundCallScope(const SoundCall& call) noexcept:previous_(backend_detail::active_call) {
+    if(call.admitted_)backend_detail::active_call=call.binding_.get();
+}
+SoundCallScope::~SoundCallScope(){backend_detail::active_call=previous_;}
+SoundCall acquireSoundCall(PS2Runtime* runtime) noexcept {
+    using namespace backend_detail;SoundCall call;std::shared_ptr<Binding> binding;Mode mode;bool joint=false;
+    {std::unique_lock<std::mutex> lock(registry.mutex);
+        while(registry.boot_resetting)registry.changed.wait(lock);
+        if(registry.mode==Mode::unselected)registry.mode=Mode::legacy;
+        mode=registry.mode;joint=registry.joint_banks;if(mode==Mode::native)binding=registry.binding.lock();
+    }
+    if(mode==Mode::legacy || (mode==Mode::native&&!joint)) {call.legacy_=true;call.status_=BankStatusV2::ok;return call;}
+    call.binding_=std::move(binding);
+    if(!call.binding_)return call;
+    if(runtime&&call.binding_->runtime!=runtime){call.status_=BankStatusV2::foreign_runtime;return call;}
+    call.admitted_=call.binding_->acquire();if(call.admitted_)call.status_=BankStatusV2::ok;
+    return call;
+}
+SoundCall acquireSoundControlCall(PS2Runtime* runtime) noexcept {
+    using namespace backend_detail;SoundCall call;std::shared_ptr<Binding> binding;Mode mode;bool joint=false;
+    {std::unique_lock<std::mutex> lock(registry.mutex);
+        while(registry.boot_resetting)registry.changed.wait(lock);
+        mode=registry.mode;joint=registry.joint_banks;if(mode==Mode::native)binding=registry.binding.lock();
+        if(mode==Mode::unselected){
+            if(registry.installing||registry.controls==UINT64_MAX)return call;
+            ++registry.controls;call.control_=true;call.legacy_=true;call.status_=BankStatusV2::ok;return call;
+        }
+    }
+    if(mode!=Mode::native||!joint){call.legacy_=true;call.status_=BankStatusV2::ok;return call;}
+    call.binding_=std::move(binding);if(!call.binding_)return call;
+    if(!runtime||call.binding_->runtime!=runtime){call.status_=BankStatusV2::foreign_runtime;return call;}
+    call.admitted_=call.binding_->acquire();if(call.admitted_)call.status_=BankStatusV2::ok;return call;
+}
+bool withAudioSetupBeforeRun(PS2Runtime& runtime,AudioSetupOperationV2 operation,void* context) noexcept {
+    if(!operation)return false;
+    auto setup=runtime.acquirePreRunSetup();if(!setup)return false;
+    {std::unique_lock<std::mutex> lock(backend_detail::registry.mutex);
+        while(backend_detail::registry.boot_resetting)backend_detail::registry.changed.wait(lock);
+        if(backend_detail::registry.mode!=backend_detail::Mode::unselected||backend_detail::registry.installing||backend_detail::registry.controls)return false;
+        backend_detail::registry.boot_resetting=true;
+    }
+    backend_detail::BootResetReservation reservation;
+    SoundCall call;call.legacy_=call.setup_=true;call.status_=BankStatusV2::ok;
+    operation(context,call);return true;
+}
+bool coversSoundRpcV2(std::uint32_t sid,std::uint32_t rpc) noexcept {
+    const auto query=rpc&0xFFu;
+    return (sid==0&&rpc==0)||(sid==1&&(query==4||query==6||query==0x0C||rpc==0x10||rpc==0x12||rpc==0x13));
+}
+BankStatusV2 SoundCall::ensure_output() const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;
+    SoundCallScope scope(*this);
+    if(legacy_)ensureHostOutput();else {auto& r=binding_->registration;r.api.ensure_host_output(r.owner.get());}
+    return BankStatusV2::ok;
+}
+BankStatusV2 SoundCall::reset_pcm() const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;SoundCallScope scope(*this);
+    if(legacy_){if(setup_)resetLegacyState();else reset();}
+    else {auto& r=binding_->registration;r.api.reset(r.owner.get());}
+    return BankStatusV2::ok;
+}
+BankStatusV2 SoundCall::submit_bank(unsigned port,const std::uint8_t* hd,std::size_t hn,const std::uint8_t* bd,std::size_t bn,const std::uint8_t* tq,std::size_t tn) const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;SoundCallScope scope(*this);
+    if(legacy_)return ps2_reo_sound::legacy_detail::submitBank(port,hd,hn,bd,bn,tq,tn)?BankStatusV2::ok:BankStatusV2::rejected;
+    return binding_->banks.submit_bank(binding_->registration.owner.get(),port,hd,hn,bd,bn,tq,tn);
+}
+BankStatusV2 SoundCall::submit_packet(const std::uint8_t* ram,std::size_t rn,const std::uint8_t* packet,std::size_t pn) const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;SoundCallScope scope(*this);
+    if(legacy_)return ps2_reo_sound::legacy_detail::submitPacket(ram,rn,packet,pn)?BankStatusV2::ok:BankStatusV2::rejected;
+    return binding_->banks.submit_packet(binding_->registration.owner.get(),ram,rn,packet,pn);
+}
+BankStatusV2 SoundCall::mix(float* out,unsigned frames) const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;SoundCallScope scope(*this);
+    if(legacy_){ps2_reo_sound::legacy_detail::mix(out,frames);return BankStatusV2::ok;}
+    return binding_->banks.mix(binding_->registration.owner.get(),out,frames);
+}
+BankStatusV2 SoundCall::reset_banks() const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;SoundCallScope scope(*this);
+    if(legacy_){ps2_reo_sound::legacy_detail::reset();return BankStatusV2::ok;}
+    return binding_->banks.reset(binding_->registration.owner.get());
+}
+BankQueryV2 SoundCall::pending_loads() const {
+    if(status_!=BankStatusV2::ok)return {status_,0};if(control_)return {BankStatusV2::unsupported,0};SoundCallScope scope(*this);
+    if(legacy_)return {BankStatusV2::ok,ps2_reo_sound::legacy_detail::pendingLoads()};
+    return binding_->banks.pending_loads(binding_->registration.owner.get());
+}
+BankQueryV2 SoundCall::port_state(unsigned port,std::uint32_t& count) const {
+    if(status_!=BankStatusV2::ok)return {status_,0};if(control_)return {BankStatusV2::unsupported,0};SoundCallScope scope(*this);
+    if(legacy_)return {BankStatusV2::ok,ps2_reo_sound::legacy_detail::portState(port,count)};
+    std::uint32_t staged{};auto result=binding_->banks.port_state(binding_->registration.owner.get(),port,staged);
+    if(result.status==BankStatusV2::ok)count=staged;return result;
+}
+BankQueryV2 SoundCall::se_state(unsigned port,unsigned index,unsigned group) const {
+    if(status_!=BankStatusV2::ok)return {status_,0};if(control_)return {BankStatusV2::unsupported,0};SoundCallScope scope(*this);
+    if(legacy_)return {BankStatusV2::ok,ps2_reo_sound::legacy_detail::seState(port,index,group)};
+    return binding_->banks.se_state(binding_->registration.owner.get(),port,index,group);
+}
+BankStatusV2 SoundCall::report_audio_paths() const {
+    if(status_!=BankStatusV2::ok)return status_;if(control_)return BankStatusV2::unsupported;SoundCallScope scope(*this);
+    if(legacy_){ps2_reo_sound::legacy_detail::reportAudioPaths();return BankStatusV2::ok;}
+    return binding_->banks.report_audio_paths(binding_->registration.owner.get());
+}
+bool resetBanksBeforeRuntimeRun(PS2Runtime& runtime) noexcept {
+    auto setup=runtime.acquirePreRunSetup();if(!setup)return false;
+    {std::unique_lock<std::mutex> lock(backend_detail::registry.mutex);
+        while(backend_detail::registry.boot_resetting)backend_detail::registry.changed.wait(lock);
+        if(backend_detail::registry.mode!=backend_detail::Mode::unselected||backend_detail::registry.installing||backend_detail::registry.controls)return false;
+        backend_detail::registry.boot_resetting=true;
+    }
+    backend_detail::BootResetReservation reservation;
+    try{ps2_reo_sound::legacy_detail::reset();return true;}catch(...){return false;}
+}
+
 namespace {
 constexpr uint32_t outputRate=48000;
 struct Channel { std::deque<int16_t> pcm; uint64_t queued=0, consumed=0, producerNs=0; uint32_t producerReports=0; };
@@ -27,6 +218,7 @@ struct Voice {
     uint32_t left=0,right=0,channels=0,frequency=48000,volume=256;
     float mixerGain=1;
     bool playing=false,draining=false; double phase=0; // draining: stopped by the game, plays out accepted PCM
+    uint64_t drainLeft=0; // samples still owed by a drain: only PCM queued when the game stopped the voice
     uint64_t lateSamples=0, skippedSamples=0, startNs=0, firstNs=0, startByte=0;
     bool firstReported=false;
     uint64_t pathActive=0,pathValid=0,pathSignal=0,pathSkipped=0;
@@ -35,6 +227,7 @@ struct Voice {
 std::mutex mutex;
 std::unordered_map<uint32_t,Channel> channels;
 std::unordered_map<uint32_t,Voice> voices;
+std::unordered_set<uint32_t> pausedMidStream;
 AudioStream stream{};
 bool ready=false;
 bool externalClock=false;
@@ -72,9 +265,13 @@ void renderLocked(float* dst, unsigned frames) {
                 li->second.pcm.pop_front();li->second.consumed+=2;
                 if(v.channels>1){ri->second.pcm.pop_front();ri->second.consumed+=2;}
                 --v.lateSamples;++v.skippedSamples;
+                if (v.drainLeft) --v.drainLeft;
                 if (pathLog) ++v.pathSkipped;
             }
-            if (v.draining && (li==channels.end() || li->second.pcm.empty() ||
+            // A paused voice consumes nothing on hardware, so its producer stops once the
+            // ring fills. Here the producer keeps refilling a draining voice; ending the
+            // drain only on an empty queue let paused music play on forever (issue #72).
+            if (v.draining && (v.drainLeft==0 || li==channels.end() || li->second.pcm.empty() ||
                 (v.channels>1 && (ri==channels.end() || ri->second.pcm.empty())))) {
                 v.draining=false;v.playing=false;v.lateSamples=0;v.phase=0;continue; // drained: really stop
             }
@@ -97,6 +294,7 @@ void renderLocked(float* dst, unsigned frames) {
                 if (li->second.pcm.empty() || (v.channels>1 && ri->second.pcm.empty())) break;
                 li->second.pcm.pop_front(); li->second.consumed+=2;
                 if (v.channels>1) { ri->second.pcm.pop_front();ri->second.consumed+=2; }
+                if (v.drainLeft) --v.drainLeft;
                 v.phase-=1.0;
             }
         }
@@ -182,8 +380,22 @@ void tickLocked() {
     }
 }
 }
-void ensureHostOutput() { reoAudioPoll();ensureOutput(); }
+void ensureHostOutput() { if(backend_detail::invoke_void<&BackendApiV1::ensure_host_output>())return; reoAudioPoll();ensureOutput(); }
 void render(float* dst,unsigned frames) {
+    auto call=backend_detail::acquire();
+    if(call.native){
+        if(call.admitted){
+            backend_detail::Scope scope(backend_detail::active_call,call.binding.get());auto& r=call.binding->registration;
+            if(call.binding->render_admitted){
+                // Transfer, do not reacquire, this complete render's lease.
+                SoundCall sound;sound.binding_=call.binding;sound.status_=BankStatusV2::ok;sound.admitted_=std::exchange(call.admitted,false);
+                call.binding->render_admitted(r.owner.get(),sound,dst,frames);
+                // SoundCall owns the transferred count through bank completion.
+            }else r.api.render(r.owner.get(),dst,frames);
+        }
+        else if(dst)std::fill(dst,dst+static_cast<size_t>(frames)*2,0.0f);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex);
         externalClock=true;
@@ -196,6 +408,14 @@ void render(float* dst,unsigned frames) {
     if (dst) for (unsigned i=0;i<frames*2;++i) dst[i]=std::clamp(dst[i]*master,-1.0f,1.0f);
 }
 bool queue(uint32_t key,const uint8_t* bytes,uint32_t length,uint64_t& endByte) {
+    auto call=backend_detail::acquire();
+    if(call.native){
+        if(!call.admitted||!key||!bytes||!length||(length&1)||length>0x4000)return false;
+        backend_detail::Scope scope(backend_detail::active_call,call.binding.get());auto& r=call.binding->registration;
+        uint64_t acceptedEnd=endByte;const bool accepted=r.api.queue(r.owner.get(),key,bytes,length,acceptedEnd);
+        if(accepted)endByte=acceptedEnd;
+        return accepted;
+    }
     if (!key || !bytes || !length || (length&1) || length>0x4000) return false;
     ensureOutput();
     std::unique_lock<std::mutex> lock(mutex);tickLocked();
@@ -232,8 +452,12 @@ bool queue(uint32_t key,const uint8_t* bytes,uint32_t length,uint64_t& endByte) 
     return true;
 }
 void configure(uint32_t voice,uint32_t left,uint32_t right,uint32_t nch,uint32_t freq,uint32_t vol,bool playing) {
+    if(backend_detail::invoke_void<&BackendApiV1::configure>(voice,left,right,nch,freq,vol,playing))return;
     ensureOutput();std::lock_guard<std::mutex> lock(mutex);tickLocked();
     auto& v=voices[voice];
+    // The RNA state is re-applied every tick and still says "playing" until the PS2RNA
+    // stop command arrives; a mid-stream pause must hold until that stop or a resume.
+    if (pausedMidStream.count(voice)) playing=false;
     if (playing) v.draining=false;
     else if (v.draining) playing=true; // drain() requested: keep playing until the queue empties
     v.left=left;v.right=right;v.channels=std::min(nch,2u);
@@ -262,24 +486,59 @@ void configure(uint32_t voice,uint32_t left,uint32_t right,uint32_t nch,uint32_t
 // Natural end of a stream: play out the PCM already queued for this voice, then stop (renderLocked).
 // configure(playing=false) alone remains an immediate pause/stop that retains or discards nothing.
 void drain(uint32_t voice) {
+    if(backend_detail::invoke_void<&BackendApiV1::drain>(voice))return;
     std::lock_guard<std::mutex> lock(mutex);
+    if (pausedMidStream.erase(voice)) return; // a real pause: stop now, keep the queue for the resume
     auto it=voices.find(voice);
     if (it==voices.end() || !it->second.playing) return;
     const auto li=channels.find(it->second.left);
     if (li==channels.end() || li->second.pcm.empty()) return;
     it->second.draining=true;it->second.lateSamples=0;
+    it->second.drainLeft=li->second.pcm.size(); // later producer PCM waits for a resume
 }
-size_t queuedSamples(uint32_t key) { std::lock_guard<std::mutex> lock(mutex);auto i=channels.find(key);return i==channels.end()?0:i->second.pcm.size(); }
-uint64_t consumed(uint32_t key) { std::lock_guard<std::mutex> lock(mutex);tickLocked();auto i=channels.find(key);return i==channels.end()?0:i->second.consumed; }
-void discard(uint32_t key) { std::lock_guard<std::mutex> lock(mutex);auto i=channels.find(key);if(i!=channels.end()){i->second.pcm.clear();i->second.consumed=i->second.queued;} }
+// The game paused this voice while its stream was still decoding (ADXT status PLAYING),
+// not at the end of a clip. On hardware the voice stops at once; the next stop request
+// must not drain the queued PCM, which belongs to the resumed stream.
+// The PS2RNA stop command follows a frame later; stop the host voice now, so a stream the
+// game starts and pauses at once (to prime it) is never heard.
+// Legacy host mixer only; a selected native audio backend owns its own voice state.
+void pauseNow(uint32_t voice,bool paused) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!paused) { pausedMidStream.erase(voice);return; } // resumed before the stop arrived
+    pausedMidStream.insert(voice);
+    const auto it=voices.find(voice);
+    if (it!=voices.end()) { it->second.playing=false;it->second.draining=false;it->second.lateSamples=0; }
+}
+size_t queuedSamples(uint32_t key) { const auto selected=backend_detail::invoke_result<&BackendApiV1::queued_samples>(size_t(0),key);if(selected.native)return selected.value; std::lock_guard<std::mutex> lock(mutex);auto i=channels.find(key);return i==channels.end()?0:i->second.pcm.size(); }
+uint64_t consumed(uint32_t key) { const auto selected=backend_detail::invoke_result<&BackendApiV1::consumed>(uint64_t(0),key);if(selected.native)return selected.value; std::lock_guard<std::mutex> lock(mutex);tickLocked();auto i=channels.find(key);return i==channels.end()?0:i->second.consumed; }
+void discard(uint32_t key) { if(backend_detail::invoke_void<&BackendApiV1::discard>(key))return; std::lock_guard<std::mutex> lock(mutex);auto i=channels.find(key);if(i!=channels.end()){i->second.pcm.clear();i->second.consumed=i->second.queued;} }
 // RNA destruction is an immediate lifecycle boundary, not a natural-end drain.
 // Keep shared channel queues and other voices intact; ring ownership is separate.
 void release(uint32_t voice) {
+    if(backend_detail::invoke_void<&BackendApiV1::release>(voice))return;
     std::lock_guard<std::mutex> lock(mutex);
-    voices.erase(voice);
+    voices.erase(voice);pausedMidStream.erase(voice);
 }
-void reset() { std::lock_guard<std::mutex> lock(mutex);reoAudioResetStreams();channels.clear();voices.clear();externalClock=false;lastTick=std::chrono::steady_clock::now(); }
+namespace {
+void resetLegacyState() { std::lock_guard<std::mutex> lock(mutex);reoAudioResetStreams();channels.clear();voices.clear();pausedMidStream.clear();externalClock=false;lastTick=std::chrono::steady_clock::now(); }
+}
+bool resetBeforeRuntimeRun(PS2Runtime& runtime) noexcept {
+    auto setup=runtime.acquirePreRunSetup();
+    if(!setup)return false;
+    {
+        std::unique_lock<std::mutex> lock(backend_detail::registry.mutex);
+        while(backend_detail::registry.boot_resetting)backend_detail::registry.changed.wait(lock);
+        if(backend_detail::registry.mode!=backend_detail::Mode::unselected || backend_detail::registry.installing||backend_detail::registry.controls)return false;
+        backend_detail::registry.boot_resetting=true;
+    }
+    backend_detail::BootResetReservation reservation;
+    resetLegacyState(); // Never hold registry/runtime locks across host hooks.
+    return true;
+}
+void reset() { if(backend_detail::invoke_void<&BackendApiV1::reset>())return; resetLegacyState(); }
 void shutdown() {
+    bool native=false;auto binding=backend_detail::shutdown_binding(native);
+    if(native){if(binding)(void)binding->shutdown();return;}
     if (ready && IsAudioDeviceReady()) { StopAudioStream(stream);UnloadAudioStream(stream); }
     ready=false;stream={};reset();
     ps2_reo_sound::reset();

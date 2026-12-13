@@ -39,7 +39,9 @@ if [[ ! -x "$APP_BIN" || "$SWIFT_SRC" -nt "$APP_BIN" ]]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.21</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.21</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>REORepoRoot</key>

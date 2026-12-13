@@ -1,9 +1,13 @@
+#include <atomic>
+#include <cstdio>
 #include <chrono>
 #include "../../cri_pcm_retire.h"
 #include "../../vblank_music_diag.h"
 #include "Common.h"
 #include "RPC.h"
 #include "Helpers/CriAudio.h"
+#include "Helpers/CriAudioBackend.h"
+#include "Helpers/CriAudioRamCapture.h"
 #include "Helpers/ReoSoundBanks.h"
 #include <deque>
 #include <unordered_set>
@@ -12,6 +16,42 @@ namespace ps2_syscalls
 {
     namespace
     {
+        // Owner-thread elapsed timing only. The report is emitted after RPC
+        // locks and the sound-call lease unwind. Existing init/logging behavior
+        // is unchanged; unknown host blocking/descheduling remains explicit.
+        struct SifInitTiming {
+            static uint64_t now() noexcept {
+                return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            }
+            static uint64_t threshold() noexcept {
+                static const uint64_t value=[] {
+                    const char* text=std::getenv("REO_CRI_SERVER_SLOW_MS");
+                    if(!text || !*text || *text=='-')return uint64_t(0);
+                    char* end=nullptr;const auto ms=std::strtoull(text,&end,10);
+                    return end && !*end && ms && ms<=60000 ? uint64_t(ms)*1000000 : uint64_t(0);
+                }();return value;
+            }
+            uint64_t points[5]{};bool admitted{},cold{};
+            SifInitTiming() noexcept {if(threshold())points[0]=now();}
+            void mark(unsigned index) noexcept {if(points[0])points[index]=now();}
+            ~SifInitTiming() {
+                if(!points[0])return;const auto end=now();
+                if(end<points[0] || end-points[0]<threshold())return;
+                static std::atomic<unsigned> reports{0};
+                if(reports.load(std::memory_order_relaxed)>=64 || reports.fetch_add(1,std::memory_order_relaxed)>=64)return;
+                const auto audio=points[1]?points[1]-points[0]:0;
+                const auto locks=points[2]?points[2]-points[1]:0;
+                const auto work=points[3]?points[3]-points[2]:0;
+                const auto logging=points[4]?points[4]-points[3]:0;
+                const auto last=points[4]?points[4]:points[1]?points[1]:points[0];
+                std::fprintf(stderr,"[SIF-INIT-TIMING] begin_ns=%llu end_ns=%llu audio_call_ns=%llu lock_wait_ns=%llu work_ns=%llu logging_ns=%llu release_ns=%llu admitted=%u cold=%u\n",
+                    (unsigned long long)points[0],(unsigned long long)end,(unsigned long long)audio,
+                    (unsigned long long)locks,(unsigned long long)work,(unsigned long long)logging,
+                    (unsigned long long)(end-last),unsigned(admitted),unsigned(cold));
+            }
+        };
+
         constexpr uint32_t kSoundDriverStatusSize = 0x42u;
         constexpr uint32_t kSoundDriverSeInfoOffset = 0x00u;
         constexpr uint32_t kSoundDriverMidiInfoOffset = 0x0Cu;
@@ -89,9 +129,10 @@ namespace ps2_syscalls
             ps2_cri_audio::configure(rna.handle,resolveRnaRing(rna.sjHandle0),resolveRnaRing(rna.sjHandle1),
                 rna.channelCount,rna.sampleFreq,rna.volume,rna.playEnabled);
         }
-        void resetDtxRpcStateUnlocked()
+        void resetDtxRpcStateUnlocked(PS2Runtime *runtime = nullptr,const ps2_cri_audio::SoundCall* admitted_audio=nullptr)
         {
-            ps2_cri_audio::reset();
+            if(admitted_audio)(void)admitted_audio->reset_pcm();
+            else if (!runtime || !ps2_cri_audio::resetBeforeRuntimeRun(*runtime)) ps2_cri_audio::reset();
             g_pcmPending.clear();g_sjxReplies.clear();g_pcmRings.clear();
             g_dtx_remote_by_id.clear();
             g_dtx_transfer_by_id.clear();
@@ -208,33 +249,35 @@ namespace ps2_syscalls
             return (value + (alignment - 1u)) & ~(alignment - 1u);
         }
 
-        void resetSoundDriverRpcStateUnlocked()
+        bool resetSoundDriverRpcStateUnlocked(ps2_cri_audio::SoundCall& audio)
         {
             const PS2SoundDriverCompatLayout compat = g_soundDriverCompatLayout;
-            ps2_reo_sound::reset();
+            if(audio.reset_banks()!=ps2_cri_audio::BankStatusV2::ok)return false;
             g_soundDriverRpcState = {};
             g_soundDriverIopRam = nullptr;
             g_soundDriverCompatLayout = compat;
+            return true;
         }
 
-        void adoptSoundDriverRuntimeUnlocked(PS2Runtime *runtime)
+        bool adoptSoundDriverRuntimeUnlocked(PS2Runtime *runtime,ps2_cri_audio::SoundCall& audio)
         {
             const uintptr_t runtimeCookie = reinterpret_cast<uintptr_t>(runtime);
             if (g_soundDriverRpcState.ownerRuntime != runtimeCookie)
             {
-                resetSoundDriverRpcStateUnlocked();
+                if(!resetSoundDriverRpcStateUnlocked(audio))return false;
                 g_soundDriverRpcState.ownerRuntime = runtimeCookie;
             }
+            return true;
         }
 
-        bool checkSoundDriverMemoryUnlocked(uint8_t *rdram, PS2Runtime *runtime)
+        bool checkSoundDriverMemoryUnlocked(uint8_t *rdram, PS2Runtime *runtime,ps2_cri_audio::SoundCall& audio)
         {
             if (!rdram || !runtime)
             {
                 return false;
             }
 
-            adoptSoundDriverRuntimeUnlocked(runtime);
+            if(!adoptSoundDriverRuntimeUnlocked(runtime,audio))return false;
             g_soundDriverIopRam = runtime->memory().getIOPRAM();
             if (!g_soundDriverIopRam)
             {
@@ -456,7 +499,7 @@ namespace ps2_syscalls
             }
         }
 
-        void handleSoundDriverCommandBuffer(uint8_t *rdram, PS2Runtime *runtime, uint32_t sendBuf, uint32_t sendSize)
+        void handleSoundDriverCommandBuffer(uint8_t *rdram, PS2Runtime *runtime, uint32_t sendBuf, uint32_t sendSize,ps2_cri_audio::SoundCall& audio)
         {
             if (!rdram || !runtime || !sendBuf || sendSize == 0u)
             {
@@ -464,7 +507,7 @@ namespace ps2_syscalls
             }
 
             std::lock_guard<std::mutex> lock(g_rpc_mutex);
-            if (!checkSoundDriverMemoryUnlocked(rdram, runtime))
+            if (!checkSoundDriverMemoryUnlocked(rdram, runtime,audio))
             {
                 return;
             }
@@ -479,8 +522,8 @@ namespace ps2_syscalls
             if (sendSize > 32u * 1024u * 1024u - physicalSend) return;
             logOriginalSoundCommands(rdram, packet, sendSize);
 
-            ps2_cri_audio::ensureHostOutput();
-            (void)ps2_reo_sound::submitPacket(rdram, 32u * 1024u * 1024u, packet, sendSize);
+            if(audio.ensure_output()!=ps2_cri_audio::BankStatusV2::ok)return;
+            (void)audio.submit_packet(rdram, 32u * 1024u * 1024u, packet, sendSize);
         }
 
         bool handleSoundDriverRpcServiceImpl(uint8_t *rdram, PS2Runtime *runtime,
@@ -488,19 +531,21 @@ namespace ps2_syscalls
                                              uint32_t sendBuf, uint32_t sendSize,
                                              uint32_t recvBuf, uint32_t recvSize,
                                              uint32_t &resultPtr,
-                                             bool &signalNowaitCompletion)
+                                             bool &signalNowaitCompletion,ps2_cri_audio::SoundCall& audio)
         {
             resultPtr = 0u;
             signalNowaitCompletion = false;
 
-            if (!runtime || !rdram)
-            {
-                return false;
+            // Owned terminal cancellation: no payload/status/owner side effects,
+            // no synthetic successful query word, and never service fallback.
+            if(!audio || (audio.native()&&(!runtime||!rdram||rdram!=runtime->memory().getRDRAM()))) {
+                signalNowaitCompletion=true;return true;
             }
+            if (!runtime || !rdram)return false;
 
             if (sid == IOP_SID_SNDDRV_COMMAND && rpcNum == IOP_RPC_SNDDRV_SUBMIT)
             {
-                handleSoundDriverCommandBuffer(rdram, runtime, sendBuf, sendSize);
+                handleSoundDriverCommandBuffer(rdram, runtime, sendBuf, sendSize,audio);
                 return true;
             }
 
@@ -512,9 +557,12 @@ namespace ps2_syscalls
             {
                 uint32_t input = 0u, words[2] = {};
                 if (sendBuf && sendSize >= 4u) (void)readGuestU32(rdram, sendBuf, input);
-                if (soundQuery == 0x0Cu) words[0] = ps2_reo_sound::pendingLoads();
-                else if (soundQuery == 6u) words[0] = ps2_reo_sound::portState(input, words[1]);
-                else words[0] = ps2_reo_sound::seState((input >> 16) & 127u, (input >> 8) & 127u, input & 127u);
+                ps2_cri_audio::BankQueryV2 query;
+                if (soundQuery == 0x0Cu) query = audio.pending_loads();
+                else if (soundQuery == 6u) query = audio.port_state(input, words[1]);
+                else query = audio.se_state((input >> 16) & 127u, (input >> 8) & 127u, input & 127u);
+                if(query.status!=ps2_cri_audio::BankStatusV2::ok){signalNowaitCompletion=true;return true;}
+                words[0]=query.value;
                 if (recvBuf && recvSize >= 4u)
                 {
                     (void)writeGuestU32(rdram, recvBuf, words[0]);
@@ -531,8 +579,9 @@ namespace ps2_syscalls
                 uint32_t responseWord = 0u;
                 {
                     std::lock_guard<std::mutex> lock(g_rpc_mutex);
-                    if (!checkSoundDriverMemoryUnlocked(rdram, runtime))
+                    if (!checkSoundDriverMemoryUnlocked(rdram, runtime,audio))
                     {
+                        if(audio.native()){signalNowaitCompletion=true;return true;}
                         return false;
                     }
                     responseWord =
@@ -557,6 +606,123 @@ namespace ps2_syscalls
             return false;
         }
 
+
+        using RamCall=ps2_cri_audio::NativeSoundRamCallV1;
+        using RamSpace=ps2_cri_audio::NativeSoundRamSpaceV1;
+        using RamControl=ps2_cri_audio::NativeSoundRamControlV1;
+        using RamOp=ps2_cri_audio::NativeSoundRamControlOpV1;
+        using RamKind=ps2_cri_audio::NativeSoundRamControlKindV1;
+        template<class T>bool capturedRead(RamCall& cap,RamSpace space,uint32_t at,T& value){
+            ps2_cri_audio::NativeSoundRamReadV1 read{space,at,{reinterpret_cast<uint8_t*>(&value),sizeof(T)}};
+            return cap.read({&read,1})==ps2_cri_audio::BankStatusV2::ok;
+        }
+        template<class T>RamOp capturedWrite(RamSpace space,uint32_t at,const T& value){
+            return {RamKind::write,space,at,{reinterpret_cast<const uint8_t*>(&value),sizeof(T)},sizeof(T)};
+        }
+        bool checkSoundDriverMemoryCaptured(uint8_t* rdram,PS2Runtime* runtime,ps2_cri_audio::SoundCall& audio,RamCall& cap){
+            if(!rdram||!runtime||!adoptSoundDriverRuntimeUnlocked(runtime,audio))return false;
+            g_soundDriverIopRam=runtime->memory().getIOPRAM();if(!g_soundDriverIopRam)return false;
+            if(!g_soundDriverRpcState.statusAddr){
+                const uint32_t status=alignUp(kSoundDriverGuestPoolBase,kSoundDriverStatusAlignment);
+                const uint32_t table=alignUp(status+kSoundDriverStatusSize,kSoundDriverAddrTableAlignment);
+                const uint32_t hd=alignUp(table+kSoundDriverAddrTableEntries*sizeof(uint32_t),kSoundDriverStorageAlignment);
+                const uint32_t sq=alignUp(hd+kSoundDriverHdRegionSize,kSoundDriverStorageAlignment);
+                const uint32_t data=alignUp(sq+kSoundDriverSqRegionSize,kSoundDriverStorageAlignment);
+                if(data+kSoundDriverDataRegionSize>kSoundDriverGuestPoolLimit)return false;
+                g_soundDriverRpcState.statusAddr=status;g_soundDriverRpcState.addrTableAddr=table;
+                g_soundDriverRpcState.hdBaseAddr=hd;g_soundDriverRpcState.sqBaseAddr=sq;g_soundDriverRpcState.dataBaseAddr=data;
+                g_soundDriverRpcState.storageBaseAddr=hd;g_soundDriverRpcState.storageSize=data+kSoundDriverDataRegionSize-hd;
+            }
+            if(!g_soundDriverRpcState.initialized){
+                const uint32_t addresses[]{g_soundDriverRpcState.hdBaseAddr,g_soundDriverRpcState.sqBaseAddr,g_soundDriverRpcState.dataBaseAddr};
+                const RamOp ops[]{
+                    {RamKind::zero,RamSpace::iop,g_soundDriverRpcState.statusAddr,{},kSoundDriverStatusSize},
+                    {RamKind::zero,RamSpace::iop,g_soundDriverRpcState.addrTableAddr,{},kSoundDriverAddrTableEntries*sizeof(uint32_t)},
+                    {RamKind::zero,RamSpace::iop,g_soundDriverRpcState.storageBaseAddr,{},g_soundDriverRpcState.storageSize},
+                    capturedWrite(RamSpace::iop,g_soundDriverRpcState.addrTableAddr,addresses[0]),
+                    capturedWrite(RamSpace::iop,g_soundDriverRpcState.addrTableAddr+4,addresses[1]),
+                    capturedWrite(RamSpace::iop,g_soundDriverRpcState.addrTableAddr+8,addresses[2])};
+                if(cap.control(ops,RamControl::status_arena)!=ps2_cri_audio::BankStatusV2::ok)return false;
+                g_soundDriverRpcState.initialized=true;
+            }
+            return true;
+        }
+        bool backfillSoundDriverStatusCaptured(RamCall& cap){
+            if(!g_soundDriverRpcState.statusAddr||!g_soundDriverCompatLayout.hasChecksumTables())return true;
+            std::array<int16_t,5> se{};std::array<int16_t,4> midi{};
+            auto readChecks=[&](uint32_t sa,uint32_t ma){const ps2_cri_audio::NativeSoundRamReadV1 reads[]{
+                {RamSpace::ee,sa,{reinterpret_cast<uint8_t*>(se.data()),sizeof(se)}},
+                {RamSpace::ee,ma,{reinterpret_cast<uint8_t*>(midi.data()),sizeof(midi)}}};
+                return cap.read(reads)==ps2_cri_audio::BankStatusV2::ok;};
+            const auto& layout=g_soundDriverCompatLayout;
+            if(!readChecks(layout.primarySeCheckAddr,layout.primaryMidiCheckAddr))return false;
+            const auto nonzero=[](const auto& values){return std::any_of(values.begin(),values.end(),[](auto x){return x!=0;});};
+            if(!nonzero(se)&&!nonzero(midi)){
+                const auto primarySe=se;const auto primaryMidi=midi;
+                if(!readChecks(layout.fallbackSeCheckAddr,layout.fallbackMidiCheckAddr))return false;
+                if(!nonzero(se)&&!nonzero(midi)){se=primarySe;midi=primaryMidi;}
+            }
+            std::array<int16_t,5> liveSe{};std::array<int16_t,4> liveMidi{};
+            const ps2_cri_audio::NativeSoundRamReadV1 reads[]{
+                {RamSpace::iop,g_soundDriverRpcState.statusAddr+kSoundDriverSeSumOffset,{reinterpret_cast<uint8_t*>(liveSe.data()),sizeof(liveSe)}},
+                {RamSpace::iop,g_soundDriverRpcState.statusAddr+kSoundDriverMidiSumOffset,{reinterpret_cast<uint8_t*>(liveMidi.data()),sizeof(liveMidi)}}};
+            if(cap.read(reads)!=ps2_cri_audio::BankStatusV2::ok)return false;
+            std::array<RamOp,9> writes{};std::size_t n=0;
+            for(unsigned i=0;i<se.size();++i)if(!liveSe[i]&&se[i])writes[n++]=capturedWrite(RamSpace::iop,g_soundDriverRpcState.statusAddr+kSoundDriverSeSumOffset+i*2,se[i]);
+            for(unsigned i=0;i<midi.size();++i)if(!liveMidi[i]&&midi[i])writes[n++]=capturedWrite(RamSpace::iop,g_soundDriverRpcState.statusAddr+kSoundDriverMidiSumOffset+i*2,midi[i]);
+            return !n||cap.control({writes.data(),n},RamControl::status_arena)==ps2_cri_audio::BankStatusV2::ok;
+        }
+        bool handleSoundDriverRpcCaptured(uint8_t* rdram,PS2Runtime* runtime,uint32_t sid,uint32_t rpcNum,
+            uint32_t sendBuf,uint32_t sendSize,uint32_t recvBuf,uint32_t recvSize,uint32_t& resultPtr,
+            bool& signalNowaitCompletion,ps2_cri_audio::SoundCall& audio,RamCall& cap){
+            resultPtr=0;signalNowaitCompletion=false;if(!cap)return true;
+            if(sid==IOP_SID_SNDDRV_COMMAND&&rpcNum==IOP_RPC_SNDDRV_SUBMIT){
+                if(!sendBuf||!sendSize)return true;
+                std::lock_guard<std::mutex> lock(g_rpc_mutex);
+                if(!checkSoundDriverMemoryCaptured(rdram,runtime,audio,cap))return true;
+                ps2_cri_audio::NativeSoundRamPacketV1 packet;
+                if(cap.snapshot(sendBuf,sendSize,packet)!=ps2_cri_audio::BankStatusV2::ok)return true;
+                (void)cap.log(packet); // Owned bytes only; log failure does not block game.
+                if(audio.ensure_output()!=ps2_cri_audio::BankStatusV2::ok)return true;
+                (void)audio.submit_packet(rdram,32u*1024u*1024u,packet.data,packet.bytes);
+                return true; // Source deliberately ignores the parser bool/status.
+            }
+            // This measured startup request used the generic host reply, not
+            // an IOP query implementation. Preserve its exact transport rules:
+            // self alias clears; a distinct short send leaves the receive tail.
+            if(sid==IOP_SID_SNDDRV_STATE&&rpcNum==0x10){
+                if(recvBuf&&recvSize){
+                    if(sendBuf&&sendSize&&sendBuf!=recvBuf){
+                        const auto bytes=std::min<std::size_t>(std::min(sendSize,recvSize),1u<<20);
+                        if(cap.forward(RamSpace::ee,sendBuf,RamSpace::ee,recvBuf,bytes)!=ps2_cri_audio::BankStatusV2::ok)return true;
+                    }else if(cap.zero(RamSpace::ee,recvBuf,std::min<std::size_t>(recvSize,1u<<20),RamControl::query_reply)!=ps2_cri_audio::BankStatusV2::ok)return true;
+                }
+                // No extra early NOWAIT signal. The normal end callback owns
+                // completion, just as in the previous generic SIF path.
+                return true;
+            }
+            const uint32_t query=rpcNum&255;
+            if(sid==IOP_SID_SNDDRV_STATE&&(query==4||query==6||query==12)){
+                uint32_t input=0,words[2]{};
+                if(sendBuf&&sendSize>=4&&!capturedRead(cap,RamSpace::ee,sendBuf,input))return true;
+                ps2_cri_audio::BankQueryV2 reply;
+                if(query==12)reply=audio.pending_loads();else if(query==6)reply=audio.port_state(input,words[1]);
+                else reply=audio.se_state((input>>16)&127,(input>>8)&127,input&127);
+                if(reply.status!=ps2_cri_audio::BankStatusV2::ok){signalNowaitCompletion=true;return true;}words[0]=reply.value;
+                if(recvBuf&&recvSize>=4){RamOp writes[]{capturedWrite(RamSpace::ee,recvBuf,words[0]),capturedWrite(RamSpace::ee,recvBuf+4,words[1])};
+                    if(cap.control({writes,recvSize>=8?2u:1u},RamControl::query_reply)!=ps2_cri_audio::BankStatusV2::ok)return true;resultPtr=recvBuf;}
+                signalNowaitCompletion=true;return true;
+            }
+            if(sid==IOP_SID_SNDDRV_STATE&&(rpcNum==IOP_RPC_SNDDRV_GET_STATUS_ADDR||rpcNum==IOP_RPC_SNDDRV_GET_ADDR_TABLE)){
+                uint32_t word{};{std::lock_guard<std::mutex> lock(g_rpc_mutex);if(!checkSoundDriverMemoryCaptured(rdram,runtime,audio,cap)){signalNowaitCompletion=true;return true;}
+                    word=rpcNum==IOP_RPC_SNDDRV_GET_STATUS_ADDR?g_soundDriverRpcState.statusAddr:g_soundDriverRpcState.addrTableAddr;}
+                if(recvBuf&&recvSize>=4){RamOp writes[]{capturedWrite(RamSpace::ee,recvBuf,word),{RamKind::zero,RamSpace::ee,recvBuf+4,{},recvSize-4}};
+                    if(cap.control({writes,recvSize>4?2u:1u},RamControl::query_reply)!=ps2_cri_audio::BankStatusV2::ok)return true;resultPtr=recvBuf;}
+                signalNowaitCompletion=true;return true;
+            }
+            return false;
+        }
+
     } // namespace
 
     bool handleSoundDriverRpcService(uint8_t *rdram, PS2Runtime *runtime,
@@ -566,12 +732,32 @@ namespace ps2_syscalls
                                      uint32_t &resultPtr,
                                      bool &signalNowaitCompletion)
     {
+        resultPtr=0;signalNowaitCompletion=false;
+        if(ps2_cri_audio::nativeSoundRamSelectedV1()&&(sid==IOP_SID_SNDDRV_COMMAND||sid==IOP_SID_SNDDRV_STATE)){
+            auto audio=ps2_cri_audio::acquireSoundCall(runtime);ps2_cri_audio::SoundCallScope audioScope(audio);
+            RamCall capture(audio,runtime,rdram,sid==IOP_SID_SNDDRV_COMMAND?ps2_cri_audio::NativeSoundRamUseV1::command:ps2_cri_audio::NativeSoundRamUseV1::query);
+            if(!audio||!capture)return true;
+            if(!ps2_cri_audio::coversSoundRpcV2(sid,rpcNum)){
+                {
+                    // Bounded failure identity only; no extra guest read or completion.
+                    static std::atomic<unsigned> reports{0};
+                    auto count=reports.load(std::memory_order_relaxed);
+                    while(count<8 && !reports.compare_exchange_weak(count,count+1,std::memory_order_relaxed)){}
+                    if(count<8)std::fprintf(stderr,"[NATIVE-SOUND-RPC-REFUSAL] reason=direct_uncovered_rpc sid=%08x rpc=%08x client=%08x send=%08x mode=%08x\n",
+                        unsigned(sid),unsigned(rpcNum),unsigned(0),unsigned(sendBuf),unsigned(0));
+                }
+                capture.reject(ps2_cri_audio::NativeSoundRamStageV1::read,ps2_cri_audio::BankStatusV2::unsupported);return true;}
+            return handleSoundDriverRpcCaptured(rdram,runtime,sid,rpcNum,sendBuf,sendSize,recvBuf,recvSize,resultPtr,signalNowaitCompletion,audio,capture);
+        }
+        if(!ps2_cri_audio::coversSoundRpcV2(sid,rpcNum))return false;
+        auto audio=ps2_cri_audio::acquireSoundCall(runtime);
+        ps2_cri_audio::SoundCallScope audioScope(audio);
         return handleSoundDriverRpcServiceImpl(rdram, runtime,
                                                sid, rpcNum,
                                                sendBuf, sendSize,
                                                recvBuf, recvSize,
                                                resultPtr,
-                                               signalNowaitCompletion);
+                                               signalNowaitCompletion,audio);
     }
 
     namespace
@@ -1158,6 +1344,47 @@ namespace ps2_syscalls
 
     } // namespace
 
+    RnaMetadataResultV1 refreshMutedRnaMetadataV1(PS2Runtime* runtime) noexcept
+    {
+        RnaMetadataResultV1 result;
+        try {
+            if (!runtime) return result;
+            auto audio=ps2_cri_audio::acquireSoundControlCall(runtime);
+            if (!audio) return result;
+            if (!audio.native() || !ps2_cri_audio::nativeSoundRamSelectedV1()) {
+                result.status=RnaMetadataStatusV1::unselected;return result;
+            }
+            ps2_cri_audio::SoundCallScope scope(audio);
+            std::lock_guard<std::mutex> lock(g_dtx_rpc_mutex);
+            result.rows=static_cast<uint32_t>(g_dtx_ps2rna_by_handle.size());
+            const auto& layout=g_dtxCompatLayout;
+            if (result.rows>2041u || !layout.hasUrpcObjectRange()) {
+                result.status=RnaMetadataStatusV1::invalid_metadata;return result;
+            }
+            // Validate the complete table before the first facade request.
+            // In particular, never reuse the legacy playing/consumption path.
+            for (const auto& entry:g_dtx_ps2rna_by_handle) {
+                const auto& rna=entry.second;result.bad_handle=entry.first;
+                if (entry.first!=rna.handle || rna.handle<layout.urpcObjBase ||
+                    rna.handle>=layout.urpcObjLimit ||
+                    (rna.handle-layout.urpcObjBase)%layout.urpcObjStride ||
+                    !rna.channelCount || rna.channelCount>2u ||
+                    rna.maxChannels<rna.channelCount || rna.maxChannels>2u) {
+                    result.status=RnaMetadataStatusV1::invalid_metadata;return result;
+                }
+                if (rna.playEnabled) {
+                    result.status=RnaMetadataStatusV1::playing_legacy;return result;
+                }
+            }
+            result.bad_handle=0;
+            for (const auto& entry:g_dtx_ps2rna_by_handle) {
+                configurePcmVoice(entry.second);++result.requests;
+            }
+            result.status=RnaMetadataStatusV1::ok;
+        } catch (...) { result.status=RnaMetadataStatusV1::failed; }
+        return result;
+    }
+
     void noteDtxSifDmaTransfer(uint8_t *rdram, uint32_t srcAddr, uint32_t dstAddr, uint32_t sizeBytes)
     {
         if (!rdram || sizeBytes < 64u)
@@ -1315,36 +1542,77 @@ namespace ps2_syscalls
         }
     }
 
-    void resetSoundDriverRpcState()
+    void resetSoundDriverRpcState(PS2Runtime* runtime)
     {
+        auto audio=ps2_cri_audio::acquireSoundCall(runtime);
+        if(!audio||(!runtime&&audio.native()))return; // V2 RPC reset requires actual runtime provenance.
+        ps2_cri_audio::SoundCallScope scope(audio);
         std::lock_guard<std::mutex> lock(g_rpc_mutex);
-        resetSoundDriverRpcStateUnlocked();
+        (void)resetSoundDriverRpcStateUnlocked(audio);
     }
+    void resetSoundDriverRpcState(){resetSoundDriverRpcState(nullptr);}
 
     void setSoundDriverCompatLayout(const PS2SoundDriverCompatLayout &layout)
     {
+        auto audio=ps2_cri_audio::acquireSoundControlCall(nullptr);if(!audio)return;
         std::lock_guard<std::mutex> lock(g_rpc_mutex);
         g_soundDriverCompatLayout = layout;
     }
 
     void clearSoundDriverCompatLayout()
     {
+        auto audio=ps2_cri_audio::acquireSoundControlCall(nullptr);if(!audio)return;
         std::lock_guard<std::mutex> lock(g_rpc_mutex);
         g_soundDriverCompatLayout = {};
     }
 
-    void setDtxCompatLayout(const PS2DtxCompatLayout &layout)
+    PS2DtxCompatLayout dtxCompatLayoutSnapshot()
     {
         std::scoped_lock lock(g_rpc_mutex, g_dtx_rpc_mutex);
-        g_dtxCompatLayout = layout;
-        resetDtxRpcStateUnlocked();
+        return g_dtxCompatLayout;
     }
 
-    void clearDtxCompatLayout()
+    void setDtxCompatLayout(const PS2DtxCompatLayout &layout, PS2Runtime *runtime)
     {
-        std::scoped_lock lock(g_rpc_mutex, g_dtx_rpc_mutex);
-        g_dtxCompatLayout = {};
-        resetDtxRpcStateUnlocked();
+        struct Arguments {const PS2DtxCompatLayout* layout;} arguments{&layout};
+        const auto operation=[](void* context,const ps2_cri_audio::SoundCall& audio) noexcept {
+            std::scoped_lock lock(g_rpc_mutex,g_dtx_rpc_mutex);
+            g_dtxCompatLayout=*static_cast<Arguments*>(context)->layout;
+            resetDtxRpcStateUnlocked(nullptr,&audio);
+        };
+        if(runtime&&ps2_cri_audio::withAudioSetupBeforeRun(*runtime,operation,&arguments))return;
+        auto audio=ps2_cri_audio::acquireSoundCall(runtime);if(!audio||(!runtime&&audio.native()))return;
+        ps2_cri_audio::SoundCallScope scope(audio);operation(&arguments,audio);
+    }
+
+    void clearDtxCompatLayout(PS2Runtime *runtime)
+    {
+        const auto operation=[](void*,const ps2_cri_audio::SoundCall& audio) noexcept {
+            std::scoped_lock lock(g_rpc_mutex,g_dtx_rpc_mutex);
+            g_dtxCompatLayout={};resetDtxRpcStateUnlocked(nullptr,&audio);
+        };
+        if(runtime&&ps2_cri_audio::withAudioSetupBeforeRun(*runtime,operation,nullptr))return;
+        auto audio=ps2_cri_audio::acquireSoundCall(runtime);if(!audio||(!runtime&&audio.native()))return;
+        ps2_cri_audio::SoundCallScope scope(audio);operation(nullptr,audio);
+    }
+
+    // Pure host-side classification; never exports an IOP pointer. An overlap
+    // that is not wholly inside the owned arena remains a sound transfer and
+    // is refused, rather than falling back to EE memory.
+    bool describeSoundDriverIopTransfer(PS2Runtime* runtime,uint32_t addr,uint32_t bytes,bool& valid)
+    {
+        valid=false;std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        if(!runtime||!g_soundDriverRpcState.statusAddr||g_soundDriverRpcState.ownerRuntime!=reinterpret_cast<uintptr_t>(runtime))return false;
+        const uint64_t begin=g_soundDriverRpcState.statusAddr,end=uint64_t(g_soundDriverRpcState.storageBaseAddr)+g_soundDriverRpcState.storageSize;
+        const uint64_t transferEnd=uint64_t(addr)+bytes;
+        if(addr>=end||transferEnd<=begin)return false;
+        valid=addr>=begin&&transferEnd<=end&&g_soundDriverIopRam;return true;
+    }
+    bool prepareSoundDriverStatusTransferCaptured(uint32_t src,uint32_t bytes,PS2Runtime* runtime,ps2_cri_audio::NativeSoundRamCallV1& cap)
+    {
+        std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        if(!runtime||g_soundDriverRpcState.ownerRuntime!=reinterpret_cast<uintptr_t>(runtime))return false;
+        return src!=g_soundDriverRpcState.statusAddr||bytes!=kSoundDriverStatusSize||backfillSoundDriverStatusCaptured(cap);
     }
 
     bool resolveSoundDriverIopTransfer(PS2Runtime *runtime, uint32_t addr, uint32_t size, uint8_t *&ptr)
@@ -1372,9 +1640,12 @@ namespace ps2_syscalls
         return true;
     }
 
-    void prepareSoundDriverStatusTransfer(uint8_t *rdram, uint32_t srcAddr, uint32_t size)
+    void prepareSoundDriverStatusTransfer(uint8_t *rdram,uint32_t srcAddr,uint32_t size,PS2Runtime* runtime,const ps2_cri_audio::SoundCall& audio)
     {
+        if(!audio||(audio.native()&&(!runtime||rdram!=runtime->memory().getRDRAM())))return;
+        ps2_cri_audio::SoundCallScope scope(audio);
         std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        if(audio.native()&&g_soundDriverRpcState.ownerRuntime!=reinterpret_cast<uintptr_t>(runtime))return;
         if (srcAddr != g_soundDriverRpcState.statusAddr || size != kSoundDriverStatusSize)
         {
             return;
@@ -1382,6 +1653,12 @@ namespace ps2_syscalls
 
         backfillSoundDriverStatusFromCompatUnlocked(rdram);
     }
+
+    void prepareSoundDriverStatusTransfer(uint8_t* rdram,uint32_t srcAddr,uint32_t size,PS2Runtime* runtime)
+    {auto audio=ps2_cri_audio::acquireSoundControlCall(runtime);prepareSoundDriverStatusTransfer(rdram,srcAddr,size,runtime,audio);}
+
+    void prepareSoundDriverStatusTransfer(uint8_t* rdram,uint32_t srcAddr,uint32_t size)
+    {prepareSoundDriverStatusTransfer(rdram,srcAddr,size,nullptr);}
 
     void finalizeSoundDriverStatusTransfer(uint8_t *rdram, uint32_t srcAddr, uint32_t dstAddr, uint32_t size)
     {
@@ -1466,7 +1743,14 @@ namespace ps2_syscalls
 
     void SifInitRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        std::scoped_lock lock(g_rpc_mutex, g_dtx_rpc_mutex);
+        SifInitTiming timing;
+        // Generic SIF entry still mutates selected PCM/sound status on init.
+        // Refuse foreign/unknown/stopped V2 before ANY such shared-state write.
+        auto audio=ps2_cri_audio::acquireSoundCall(runtime);timing.mark(1);
+        if(!audio||(audio.native()&&(!runtime||rdram!=runtime->memory().getRDRAM()))){setReturnS32(ctx,-1);return;}
+        timing.admitted=true;
+        ps2_cri_audio::SoundCallScope scope(audio);
+        std::scoped_lock lock(g_rpc_mutex, g_dtx_rpc_mutex);timing.mark(2);
         if (runtime)
         {
             runtime->iop().init(rdram);
@@ -1479,10 +1763,11 @@ namespace ps2_syscalls
             g_rpc_packet_index = 0;
             g_rpc_server_index = 0;
             g_rpc_active_queue = 0;
-            resetDtxRpcStateUnlocked();
+            resetDtxRpcStateUnlocked(nullptr,audio.native()?&audio:nullptr);
             g_soundDriverRpcState.initialized = false;
             g_rpc_initialized = true;
-            RUNTIME_LOG("[SifInitRpc] Initialized");
+            timing.cold=true;timing.mark(3);
+            RUNTIME_LOG("[SifInitRpc] Initialized");timing.mark(4);
         }
         else
         {
@@ -1499,7 +1784,8 @@ namespace ps2_syscalls
             // 0x1ab560 twice), while PCSX2 keeps cycling ~120 packets/s/channel.
             // The sound-driver state keeps its D36-tested lazy re-init here.
             g_soundDriverRpcState.initialized = false;
-            RUNTIME_LOG("[SifInitRpc] re-init (DTX server state kept)" << std::endl);
+            timing.mark(3);
+            RUNTIME_LOG("[SifInitRpc] re-init (DTX server state kept)" << std::endl);timing.mark(4);
         }
         setReturnS32(ctx, 0);
     }
@@ -1575,9 +1861,139 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
+    // Companion-only builtin sound transport. The legacy SifCallRpc body below
+    // remains the default when this separately versioned companion is absent.
+    bool tryNativeSoundRamRpc(uint8_t* rdram,R5900Context* ctx,PS2Runtime* runtime)
+    {
+        if(!ps2_cri_audio::nativeSoundRamSelectedV1())return false;
+        const uint32_t cp=getRegU32(ctx,4),rpc=getRegU32(ctx,5),mode=getRegU32(ctx,6),send=getRegU32(ctx,7);
+        uint32_t sid{},mapped{};
+        {std::lock_guard<std::mutex> lock(g_rpc_mutex);auto it=g_rpc_clients.find(cp);
+            if(it==g_rpc_clients.end()||(it->second.sid!=IOP_SID_SNDDRV_COMMAND&&it->second.sid!=IOP_SID_SNDDRV_STATE))return false;
+            sid=it->second.sid;auto server=g_rpc_servers.find(sid);
+            if(sid&&server!=g_rpc_servers.end())mapped=server->second.sd_ptr;}
+        auto audio=ps2_cri_audio::acquireSoundCall(runtime);ps2_cri_audio::SoundCallScope scope(audio);
+        RamCall cap(audio,runtime,rdram,sid==IOP_SID_SNDDRV_COMMAND?ps2_cri_audio::NativeSoundRamUseV1::command:ps2_cri_audio::NativeSoundRamUseV1::query);
+        const auto early=[&]{setReturnS32(ctx,-1);return true;};
+        if(!audio||!cap)return early(); // No client reads or guessed completion.
+        if(!ps2_cri_audio::coversSoundRpcV2(sid,rpc)){
+            {
+                // Bounded failure identity only; no extra guest read or completion.
+                static std::atomic<unsigned> reports{0};
+                auto count=reports.load(std::memory_order_relaxed);
+                while(count<8 && !reports.compare_exchange_weak(count,count+1,std::memory_order_relaxed)){}
+                if(count<8)std::fprintf(stderr,"[NATIVE-SOUND-RPC-REFUSAL] reason=uncovered_rpc sid=%08x rpc=%08x client=%08x send=%08x mode=%08x\n",
+                    unsigned(sid),unsigned(rpc),unsigned(cp),unsigned(send),unsigned(mode));
+            }
+            cap.reject(ps2_cri_audio::NativeSoundRamStageV1::read,ps2_cri_audio::BankStatusV2::unsupported);return early();}
+        uint32_t stack[6]{};const uint32_t sp=getRegU32(ctx,29);
+        ps2_cri_audio::NativeSoundRamReadV1 reads[6]{};
+        const uint32_t offsets[]{0,0x10,0x14,0x18,0x1c,0x20};
+        for(unsigned i=0;i<6;++i)reads[i]={RamSpace::ee,sp+offsets[i],{reinterpret_cast<uint8_t*>(&stack[i]),4}};
+        if(cap.read(reads)!=ps2_cri_audio::BankStatusV2::ok)return early();
+        const auto pointer=[](uint32_t v){const auto n=v&0x1fffffffu;return !v||(n>=0x10000u&&n<PS2_RAM_SIZE);};
+        const auto plausible=[&](uint32_t n,uint32_t b,uint32_t m,uint32_t f){return n<=0x2000000u&&pointer(b)&&m<=0x2000000u&&pointer(f);};
+        const uint32_t nr=getRegU32(ctx,8),br=getRegU32(ctx,9),mr=getRegU32(ctx,10),fr=getRegU32(ctx,11);
+        const bool reg=plausible(nr,br,mr,fr),stk=plausible(stack[1],stack[2],stack[3],stack[4]);
+        const bool useReg=reg||!stk||((fr&&pointer(fr))&&!(stack[4]&&pointer(stack[4])));
+        const uint32_t n=useReg?nr:stack[1],recv=useReg?br:stack[2],rn=useReg?mr:stack[3];
+        const uint32_t end=useReg?fr:stack[4],param=useReg?stack[0]:stack[5];
+        t_SifRpcClientData client{};if(!capturedRead(cap,RamSpace::ee,cp,client))return early();
+        const uint32_t serverPtr=mapped?mapped:client.server;
+        t_SifRpcServerData sd{};
+        if(serverPtr&&!capturedRead(cap,RamSpace::ee,serverPtr,sd))return early();
+        // A builtin service with an EE server callback is outside this profile.
+        // Descriptor overlap would make original sequential pointer reads
+        // self-mutating; refuse before metadata/transport/core effects.
+        const uint64_t c=cp&0x1fffffffu,s=serverPtr&0x1fffffffu;
+        const uint64_t dest=sd.buf&0x1fffffffu,copyBytes=std::min<std::size_t>(n,1u<<20);
+        const auto overlap=[](uint64_t a,uint64_t n1,uint64_t b,uint64_t n2){return n1&&n2&&a<b+n2&&b<a+n1;};
+        const bool transportMetadata=serverPtr&&sd.buf&&send&&n&&
+            (overlap(dest,copyBytes,c,sizeof(client))||overlap(dest,copyBytes,s,sizeof(sd)));
+        if((serverPtr&&sd.func)||(serverPtr&&c<s+sizeof(sd)&&s<c+sizeof(client))||transportMetadata){
+            {
+                // Bounded failure identity only; no extra guest read or completion.
+                static std::atomic<unsigned> reports{0};
+                auto count=reports.load(std::memory_order_relaxed);
+                while(count<8 && !reports.compare_exchange_weak(count,count+1,std::memory_order_relaxed)){}
+                if(count<8)std::fprintf(stderr,"[NATIVE-SOUND-RPC-REFUSAL] reason=server_or_metadata sid=%08x rpc=%08x client=%08x send=%08x mode=%08x\n",
+                    unsigned(sid),unsigned(rpc),unsigned(cp),unsigned(send),unsigned(mode));
+            }
+            cap.reject(ps2_cri_audio::NativeSoundRamStageV1::read,ps2_cri_audio::BankStatusV2::unsupported);return early();}
+        uint32_t sema=static_cast<uint32_t>(client.hdr.sema_id);bool semaKnown=true;
+        const auto completionId=[&]{return sema==0xffffffffu||!sema?param:sema;};
+        const auto refreshSema=[&]{semaKnown=capturedRead(cap,RamSpace::ee,cp+offsetof(t_SifRpcClientData,hdr)+offsetof(t_SifRpcHeader,sema_id),sema);return semaKnown;};
+        bool effected=false;
+        const auto finish=[&](bool ok){
+            if(effected){std::lock_guard<std::mutex> lock(g_rpc_mutex);g_rpc_clients[cp].busy=false;}
+            if(!ok&&effected&&semaKnown)(void)signalRpcCompletionSema(completionId());
+            setReturnS32(ctx,ok?0:-1);return true;
+        };
+        const auto put=[&](uint32_t at,const auto& value){const auto op=capturedWrite(RamSpace::ee,at,value);return cap.control({&op,1},RamControl::rpc_metadata)==ps2_cri_audio::BankStatusV2::ok;};
+        const RamOp metadata[]{
+            capturedWrite(RamSpace::ee,cp+offsetof(t_SifRpcClientData,command),rpc),
+            capturedWrite(RamSpace::ee,cp+offsetof(t_SifRpcClientData,end_function),end),
+            capturedWrite(RamSpace::ee,cp+offsetof(t_SifRpcClientData,end_param),param),
+            capturedWrite(RamSpace::ee,cp+offsetof(t_SifRpcClientData,hdr)+offsetof(t_SifRpcHeader,mode),mode)};
+        if(cap.control(metadata,RamControl::rpc_metadata)!=ps2_cri_audio::BankStatusV2::ok)return early();
+        effected=true;
+        {std::lock_guard<std::mutex> lock(g_rpc_mutex);g_rpc_clients[cp].busy=true;g_rpc_clients[cp].last_rpc=rpc;}
+        if(mapped&&client.server!=mapped&&!put(cp+offsetof(t_SifRpcClientData,server),mapped))return finish(false);
+        if(serverPtr){
+            // No metadata struct overlap admitted; pkt_addr was unchanged by
+            // the four original client field writes above.
+            const uint32_t rmode=((mode&kSifRpcModeNowait)&&!end)?0:1,zero=0;
+            const RamOp writes[]{
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,client),cp),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,pkt_addr),client.hdr.pkt_addr),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,rpc_number),rpc),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,size),n),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,recvbuf),recv),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,rsize),rn),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,rmode),rmode),
+                capturedWrite(RamSpace::ee,serverPtr+offsetof(t_SifRpcServerData,rid),zero)};
+            if(cap.control(writes,RamControl::rpc_metadata)!=ps2_cri_audio::BankStatusV2::ok)return finish(false);
+            // The original reads buf after its metadata writes. Distinct fields
+            // make the value unchanged under the admitted descriptor domain.
+            if(sd.buf&&send&&n){
+                if(cap.forward(RamSpace::ee,send,RamSpace::ee,sd.buf,std::min<std::size_t>(n,1u<<20))!=ps2_cri_audio::BankStatusV2::ok)return finish(false);
+                semaKnown=false; // Only a successful copy can change metadata.
+                if(!refreshSema())return finish(false);
+            }
+        }
+        runtime->iop().init(rdram);
+        uint32_t result{};bool signal=false;
+        const bool handled=handleSoundDriverRpcCaptured(rdram,runtime,sid,rpc,send,n,recv,rn,result,signal,audio,cap);
+        if(!handled||!cap)return finish(false);
+        // Query replies can alias client metadata; observe completion only
+        // after those writes, through the same read capability.
+        if(!refreshSema())return finish(false);
+        if(signal&&(mode&kSifRpcModeNowait))(void)signalRpcCompletionSema(completionId());
+        if(end){
+            bool invoked=rpcInvokeFunction(rdram,ctx,runtime,end,param,0,0,0,nullptr);
+            if(!invoked&&end>=0x10000u&&runtime->hasFunction(end-0x10000u))invoked=rpcInvokeFunction(rdram,ctx,runtime,end-0x10000u,param,0,0,0,nullptr);
+            PS2SoundDriverCompatLayout compat{};{std::lock_guard<std::mutex> lock(g_rpc_mutex);compat=g_soundDriverCompatLayout;}
+            if(!refreshSema())return finish(false);
+            if(compat.matchesCompletionCallback(end)){
+                (void)signalRpcCompletionSema(completionId());
+                if(compat.busyFlagAddr&&compat.matchesClearBusyCallback(end)){
+                    const uint32_t zero=0;if(!put(compat.busyFlagAddr,zero))return finish(false);
+                }
+            }
+            if(!invoked){
+                // The compat busy word can alias client.hdr.sema_id. Original
+                // fallback observes it again AFTER that write.
+                if(!refreshSema())return finish(false);
+                (void)signalRpcCompletionSema(completionId());
+            }
+        }
+        return finish(true);
+    }
+
     void SifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);
+        if(tryNativeSoundRamRpc(rdram,ctx,runtime))return;
 
         uint32_t clientPtr = getRegU32(ctx, 4);
         uint32_t rpcNum = getRegU32(ctx, 5);
@@ -1747,6 +2163,20 @@ namespace ps2_syscalls
             }
         }
 
+        // Classify before any transport payload copy. Hold accepted audio
+        // through generic result writes, semaphore completion and end callback.
+        const bool isSoundRpc=ps2_cri_audio::coversSoundRpcV2(sid,rpcNum);
+        ps2_cri_audio::SoundCall soundCall;
+        if(isSoundRpc)soundCall=ps2_cri_audio::acquireSoundCall(runtime);
+        ps2_cri_audio::SoundCallScope soundScope(soundCall);
+        if(isSoundRpc&&(!soundCall||(soundCall.native()&&(!runtime||rdram!=runtime->memory().getRDRAM())))) {
+            // Terminal cancellation, not a successful query or legacy fallback.
+            // No packet/result/arena access or guest end callback follows.
+            {std::lock_guard<std::mutex> lock(g_rpc_mutex);g_rpc_clients[clientPtr].busy=false;}
+            uint32_t semaId=static_cast<uint32_t>(client->hdr.sema_id);
+            if(semaId==0xFFFFFFFFu||semaId==0u)semaId=endParam;
+            (void)signalRpcCompletionSema(semaId);setReturnS32(ctx,-1);return;
+        }
         uint32_t serverPtr = client->server;
         t_SifRpcServerData *sd = serverPtr ? reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, serverPtr)) : nullptr;
 
@@ -1805,12 +2235,15 @@ namespace ps2_syscalls
             runtime->iop().init(rdram);
             uint32_t iopResultPtr = 0u;
             bool iopSignalNowaitCompletion = false;
-            if (runtime->iop().handleRPC(runtime,
+            const bool iopHandled=isSoundRpc
+                ? handleSoundDriverRpcServiceImpl(rdram,runtime,sid,rpcNum,sendBuf,sendSize,recvBuf,recvSize,iopResultPtr,iopSignalNowaitCompletion,soundCall)
+                : runtime->iop().handleRPC(runtime,
                                          sid, rpcNum,
                                          sendBuf, sendSize,
                                          recvBuf, recvSize,
                                          iopResultPtr,
-                                         iopSignalNowaitCompletion))
+                                         iopSignalNowaitCompletion);
+            if(iopHandled)
             {
                 handled = true;
                 resultPtr = iopResultPtr;

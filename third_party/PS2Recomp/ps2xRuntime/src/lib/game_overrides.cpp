@@ -177,7 +177,7 @@ namespace ps2_game_overrides
     void applyMatching(PS2Runtime &runtime, const std::string &elfPath, uint32_t entry)
     {
         ps2_syscalls::clearSoundDriverCompatLayout();
-        ps2_syscalls::clearDtxCompatLayout();
+        ps2_syscalls::clearDtxCompatLayout(&runtime);
         ps2_stubs::clearMpegCompatLayout();
 
         std::vector<Descriptor> descriptors;
@@ -289,7 +289,7 @@ namespace
         layout.urpcFnTableBase = 0x0034FED0u;
         layout.urpcObjTableBase = 0x0034FFD0u;
         layout.dispatcherFuncAddr = 0x002FABC0u;
-        ps2_syscalls::setDtxCompatLayout(layout);
+        ps2_syscalls::setDtxCompatLayout(layout, &runtime);
     }
 
     void applyRecvxMpegCompat(PS2Runtime &runtime)

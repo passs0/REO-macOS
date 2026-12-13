@@ -35,10 +35,14 @@ namespace ps2_syscalls
     void joinAllGuestHostThreads();
     void detachAllGuestHostThreads();
     void resetSoundDriverRpcState();
+    void resetSoundDriverRpcState(PS2Runtime* runtime);
     void setSoundDriverCompatLayout(const PS2SoundDriverCompatLayout &layout);
     void clearSoundDriverCompatLayout();
-    void setDtxCompatLayout(const PS2DtxCompatLayout &layout);
-    void clearDtxCompatLayout();
+#define PS2_RUNTIME_HAS_DTX_LAYOUT_SNAPSHOT 1
+    // Host-only admission snapshot; no guest objects or pending requests copied.
+    PS2DtxCompatLayout dtxCompatLayoutSnapshot();
+    void setDtxCompatLayout(const PS2DtxCompatLayout &layout, PS2Runtime *runtime = nullptr);
+    void clearDtxCompatLayout(PS2Runtime *runtime = nullptr);
     void EnsureVSyncWorkerRunning(uint8_t *rdram, PS2Runtime *runtime);
     uint64_t GetCurrentVSyncTick();
     uint64_t WaitForNextVSyncTick(uint8_t *rdram, PS2Runtime *runtime);

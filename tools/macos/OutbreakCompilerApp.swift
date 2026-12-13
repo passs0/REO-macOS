@@ -135,13 +135,13 @@ enum CompilerCore {
         }
         // Fallback: if running from build-macos/... or repo root
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        if FileManager.default.fileExists(atPath: cwd.appendingPathComponent("tools/macos/build.py").path) {
+        if FileManager.default.fileExists(atPath: cwd.appendingPathComponent("tools/macos/OutbreakCompilerApp.swift").path) {
             return cwd
         }
         let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         var probe = exeDir
         for _ in 0..<5 {
-            if FileManager.default.fileExists(atPath: probe.appendingPathComponent("tools/macos/build.py").path) {
+            if FileManager.default.fileExists(atPath: probe.appendingPathComponent("tools/macos/OutbreakCompilerApp.swift").path) {
                 return probe
             }
             probe = probe.deletingLastPathComponent()
@@ -520,8 +520,8 @@ enum CompilerCore {
             "CFBundleExecutable": "Outbreak",
             "CFBundleIconFile": "AppIcon",
             "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": "1.0.0",
-            "CFBundleVersion": "1",
+            "CFBundleShortVersionString": "1.0.21",
+            "CFBundleVersion": "1.0.21",
             "LSMinimumSystemVersion": "12.0",
             "NSHighResolutionCapable": true,
             "LSApplicationCategoryType": "public.app-category.games",
@@ -571,36 +571,63 @@ enum CompilerCore {
         }
     }
 
-    static func buildOne(
-        source: URL,
-        repoRoot: URL,
-        options: BuildOptions,
-        moltenDylib: URL,
+    private static let gsPin = "cc6184af7e0c03da603045ca371ffa5dae9b0655"
+    private static let granitePin = "16e7395f6a4858c1783dbf6f521f90b9d5f82ac5"
+    private static let elfioPin = "7d30a22fc5aac06adfe7887ae57f3701b6b5f913"
+    private static let toml11Pin = "b389bbc4ebf90fa2fe7651de3046fb19f661ba3c"
+
+    static func runCapture(
+        _ executable: String,
+        args: [String],
+        cwd: URL? = nil,
+        env: [String: String]? = nil,
+        inputData: Data? = nil
+    ) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        if let cwd { process.currentDirectoryURL = cwd }
+        if let env { process.environment = env }
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        if let inputData {
+            let inPipe = Pipe()
+            process.standardInput = inPipe
+            try process.run()
+            inPipe.fileHandleForWriting.write(inputData)
+            try? inPipe.fileHandleForWriting.close()
+        } else {
+            try process.run()
+        }
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let errText = String(data: errData, encoding: .utf8) ?? ""
+            throw CompilerError.message("Command failed (\(executable) \(args.joined(separator: " "))): \(errText)")
+        }
+        return outData
+    }
+
+    static func runManaged(
+        _ executable: String,
+        args: [String],
+        cwd: URL? = nil,
+        env: [String: String]? = nil,
         log: @escaping (String) -> Void,
         registerProcess: ((Process?) -> Void)? = nil
-    ) throws -> URL {
-        let (profile, isAppUpdate) = try inspectSource(source)
-        log("Recognized: \(profile.title) (\(profile.elfName))\n")
-
-        let buildDir = repoRoot.appendingPathComponent("build-macos")
-        let buildScript = repoRoot.appendingPathComponent("tools/macos/build.py")
-        let sourceFlag = isAppUpdate ? "--data-dir" : "--iso"
-        let sourceVal = isAppUpdate ? source.appendingPathComponent("Contents/Resources/data").path : source.path
-
-        let env = augmentedEnvironment()
-        let python = findExecutable("python3", env: env) ?? "/usr/bin/python3"
-
+    ) throws {
+        log("+ \(URL(fileURLWithPath: executable).lastPathComponent) \(args.joined(separator: " "))\n")
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: python)
-        process.arguments = [
-            buildScript.path,
-            sourceFlag, sourceVal,
-            "--game", profile.key,
-            "--jobs", "\(options.jobs)",
-            "--build", buildDir.path,
-        ]
-        process.currentDirectoryURL = repoRoot
-        process.environment = env
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        if let cwd { process.currentDirectoryURL = cwd }
+        if let env { process.environment = env }
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -618,26 +645,477 @@ enum CompilerCore {
         registerProcess?(nil)
 
         if process.terminationStatus != 0 {
-            throw CompilerError.message("Recompilation failed with exit code \(process.terminationStatus).")
+            throw CompilerError.message("Command failed (\(URL(fileURLWithPath: executable).lastPathComponent)) with exit code \(process.terminationStatus).")
+        }
+    }
+
+    static func sourceStateHash(at repoDir: URL, patches: [URL], gitExe: String, env: [String: String]) throws -> String {
+        var pathsSet = Set<String>()
+        for patch in patches {
+            if let text = try? String(contentsOf: patch, encoding: .utf8) {
+                for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                    if line.hasPrefix("+++ b/") {
+                        pathsSet.insert(String(line.dropFirst(6)))
+                    }
+                }
+            }
+        }
+        var buf = try runCapture(gitExe, args: ["diff", "--binary", "--ignore-submodules=dirty"], cwd: repoDir, env: env)
+        for name in pathsSet.sorted() {
+            buf.append(Data(name.utf8))
+            let target = repoDir.appendingPathComponent(name)
+            if let fileBytes = try? Data(contentsOf: target) {
+                buf.append(fileBytes)
+            } else {
+                buf.append(Data("<deleted>".utf8))
+            }
+        }
+        return sha256Hex(buf)
+    }
+
+    static func prepareDependency(
+        at path: URL,
+        url: String,
+        pin: String,
+        patchDir: URL? = nil,
+        gitExe: String,
+        env: [String: String],
+        log: @escaping (String) -> Void,
+        registerProcess: ((Process?) -> Void)? = nil
+    ) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path.appendingPathComponent(".git").path) {
+            if fm.fileExists(atPath: path.path),
+               let contents = try? fm.contentsOfDirectory(atPath: path.path),
+               !contents.isEmpty {
+                throw CompilerError.message("Dependency directory is not empty: \(path.path)")
+            }
+            try runManaged(gitExe, args: ["clone", "--no-checkout", url, path.path], env: env, log: log, registerProcess: registerProcess)
+            try runManaged(gitExe, args: ["checkout", "--detach", pin], cwd: path, env: env, log: log, registerProcess: registerProcess)
         }
 
+        let actualData = try runCapture(gitExe, args: ["rev-parse", "HEAD"], cwd: path, env: env)
+        let actual = String(decoding: actualData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard actual == pin else {
+            throw CompilerError.message("Preserve \(path.path); expected revision \(pin), found \(actual)")
+        }
+
+        guard let patchDir, fm.fileExists(atPath: patchDir.path) else { return }
+        let patches = (try fm.contentsOfDirectory(at: patchDir, includingPropertiesForKeys: nil))
+            .filter { $0.pathExtension == "patch" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if patches.isEmpty { return }
+
+        let gitDirData = try runCapture(gitExe, args: ["rev-parse", "--absolute-git-dir"], cwd: path, env: env)
+        let gitDir = URL(fileURLWithPath: String(decoding: gitDirData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        let receiptURL = gitDir.appendingPathComponent("reo-macos-patches.json")
+
+        var patchBundle = Data()
+        for patch in patches {
+            patchBundle.append(Data(patch.lastPathComponent.utf8))
+            patchBundle.append(try Data(contentsOf: patch))
+        }
+        let identity = sha256Hex(patchBundle)
+
+        if let savedData = try? Data(contentsOf: receiptURL),
+           let saved = try? JSONSerialization.jsonObject(with: savedData) as? [String: String],
+           saved["patches"] == identity,
+           saved["source"] == (try sourceStateHash(at: path, patches: patches, gitExe: gitExe, env: env)) {
+            return
+        }
+        if fm.fileExists(atPath: receiptURL.path) {
+            throw CompilerError.message("Dependency patches or sources changed in \(path.path); preserve it before preparing a fresh checkout.")
+        }
+
+        let statusData = try runCapture(gitExe, args: ["status", "--porcelain"], cwd: path, env: env)
+        if !String(decoding: statusData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw CompilerError.message("Dependency has existing changes; preserved: \(path.path)")
+        }
+
+        for patch in patches {
+            let raw = try Data(contentsOf: patch)
+            let lf = Data(String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n").utf8)
+            _ = try runCapture(gitExe, args: ["apply", "--check", "-"], cwd: path, env: env, inputData: lf)
+            _ = try runCapture(gitExe, args: ["apply", "-"], cwd: path, env: env, inputData: lf)
+        }
+
+        let receipt: [String: String] = [
+            "patches": identity,
+            "source": try sourceStateHash(at: path, patches: patches, gitExe: gitExe, env: env),
+        ]
+        let receiptBytes = try JSONSerialization.data(withJSONObject: receipt, options: [.prettyPrinted, .sortedKeys])
+        try receiptBytes.write(to: receiptURL)
+    }
+
+    static func verifyGenerationRecord(generatedDir: URL, elfURL: URL, recompilerURL: URL, checkFiles: Bool) throws {
+        let recordData = try Data(contentsOf: generatedDir.appendingPathComponent("generation.json"))
+        guard let record = try JSONSerialization.jsonObject(with: recordData) as? [String: Any],
+              let elfSha = record["elfSha256"] as? String,
+              let recompSha = record["recompilerSha256"] as? String else {
+            throw CompilerError.message("Invalid generation.json in \(generatedDir.path)")
+        }
+        let actualElfSha = sha256Hex(try Data(contentsOf: elfURL))
+        let actualRecompSha = sha256Hex(try Data(contentsOf: recompilerURL))
+        if elfSha != actualElfSha || recompSha != actualRecompSha {
+            throw CompilerError.message("Generated sources belong to a different disc or recompiler; preserve them and use a fresh build directory.")
+        }
+        if checkFiles, let files = record["files"] as? [[String: Any]] {
+            for item in files {
+                guard let rel = item["path"] as? String, let expected = item["sha256"] as? String else { continue }
+                let fileData = try Data(contentsOf: generatedDir.appendingPathComponent(rel))
+                if sha256Hex(fileData) != expected {
+                    throw CompilerError.message("Generated source changed: \(rel)")
+                }
+            }
+        }
+    }
+
+    static func ensureSymlink(at link: URL, to target: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: link.path) || (try? fm.attributesOfItem(atPath: link.path)) != nil {
+            let resolved = link.resolvingSymlinksInPath().standardizedFileURL
+            if resolved != target.standardizedFileURL {
+                throw CompilerError.message("Existing generated directory preserved: \(link.path)")
+            }
+        } else {
+            try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        }
+    }
+
+    static func syncFile2Project(
+        repoRoot: URL,
+        projectDir: URL,
+        ps2Dir: URL,
+        gitExe: String,
+        env: [String: String],
+        log: @escaping (String) -> Void
+    ) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        let rsync = findExecutable("rsync", env: env) ?? "/usr/bin/rsync"
+
+        let lsFiles = try? runCapture(gitExe, args: ["ls-files", "-z"], cwd: repoRoot, env: env)
+        if let lsFiles, !lsFiles.isEmpty {
+            let entries = lsFiles.split(separator: 0).filter { !$0.isEmpty && Data($0) != Data("third_party/PS2Recomp".utf8) }
+            var nulList = Data()
+            for entry in entries {
+                nulList.append(entry)
+                nulList.append(0)
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: rsync)
+            proc.arguments = ["-a", "--from0", "--files-from=-", repoRoot.path + "/", projectDir.path]
+            proc.environment = env
+            let inPipe = Pipe()
+            proc.standardInput = inPipe
+            try proc.run()
+            inPipe.fileHandleForWriting.write(nulList)
+            try? inPipe.fileHandleForWriting.close()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                throw CompilerError.message("rsync failed while syncing File #2 workspace.")
+            }
+        } else {
+            let excludes = [
+                ".git/", ".DS_Store", "build/", "build-*/", "cmake-build-*/", "out/",
+                "dist/", "deps/", "third_party/build/", "third_party/PS2Recomp/",
+                "recomp_output/", "recomp/config/output*/", "tools/ps2_debug/overlay_dumps/",
+                "iso/", "extracted/", "game_data*/", "resident-evil-outbreak-file-2/",
+                "network-server/", "saves/", "data/", "gs_frames/", "*.app/",
+                "*.iso", "*.ISO", "*.bin", "*.BIN", "*.elf", "*.ELF", "*.cue",
+                "*.CUE", "*.zip", "*.7z", "*.dmp", "*.mcd", "*.sqlite", "*.sqlite3",
+                "*.o", "*.obj", "*.exe", "*.dll", "*.so", "*.dylib", "*.lib", "*.a",
+                "*.pdb", "*.ilk", "*.exp", "*.spv", "*.cache", "*.recomp.cpp",
+                "*.tmp", "*.log", ".env", ".env.*", ".claude/", ".codex/", ".opencode/",
+                "__pycache__/", ".venv/", "venv/", "bin/", "obj/", "artifacts/",
+            ]
+            var args = ["-a", "--include", ".env.example"]
+            for pat in excludes { args.append(contentsOf: ["--exclude", pat]) }
+            args.append(contentsOf: [repoRoot.path + "/", projectDir.path])
+            try runManaged(rsync, args: args, env: env, log: log)
+        }
+
+        let ps2Dst = projectDir.appendingPathComponent("third_party/PS2Recomp")
+        try fm.createDirectory(at: ps2Dst, withIntermediateDirectories: true)
+        try runManaged(
+            rsync,
+            args: [
+                "-a",
+                "--exclude", "ps2xRuntime/src/lib/irq_cpu_original/",
+                "--exclude", "ps2xRuntime/src/lib/local_source_catalogues/",
+                ps2Dir.path + "/",
+                ps2Dst.path + "/",
+            ],
+            env: env,
+            log: log
+        )
+    }
+
+    static func buildOne(
+        source: URL,
+        repoRoot: URL,
+        options: BuildOptions,
+        moltenDylib: URL,
+        log: @escaping (String) -> Void,
+        registerProcess: ((Process?) -> Void)? = nil
+    ) throws -> URL {
+        let (profile, isAppUpdate) = try inspectSource(source)
+        log("Recognized: \(profile.title) (\(profile.elfName))\n")
+
+        let fm = FileManager.default
+        let env = augmentedEnvironment()
+        guard let gitExe = findExecutable("git", env: env),
+              let cmakeExe = findExecutable("cmake", env: env) else {
+            throw CompilerError.message("Missing git or cmake in PATH.")
+        }
+        let python = findExecutable("python3", env: env) ?? "/usr/bin/python3"
+
+        let buildDir = repoRoot.appendingPathComponent("build-macos")
+        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+
+        let ps2Dir = repoRoot.appendingPathComponent("third_party/PS2Recomp")
+        let gsDir = buildDir.appendingPathComponent("parallel-gs-source")
+        let elfioDir = buildDir.appendingPathComponent("elfio-source")
+        let toml11Dir = buildDir.appendingPathComponent("ps2recomp/_deps/toml11-src")
+
+        guard fm.fileExists(atPath: ps2Dir.appendingPathComponent("CMakeLists.txt").path) else {
+            throw CompilerError.message("Missing vendored third_party/PS2Recomp.")
+        }
+        try prepareDependency(
+            at: gsDir, url: "https://github.com/Arntzen-Software/parallel-gs.git", pin: gsPin,
+            patchDir: repoRoot.appendingPathComponent("third_party/patches/parallel-gs"),
+            gitExe: gitExe, env: env, log: log, registerProcess: registerProcess
+        )
+        try runManaged(gitExe, args: ["submodule", "update", "--init", "Granite"], cwd: gsDir, env: env, log: log, registerProcess: registerProcess)
+        let graniteDir = gsDir.appendingPathComponent("Granite")
+        try prepareDependency(
+            at: graniteDir, url: "https://github.com/Themaister/Granite.git", pin: granitePin,
+            patchDir: repoRoot.appendingPathComponent("third_party/patches/granite"),
+            gitExe: gitExe, env: env, log: log, registerProcess: registerProcess
+        )
+        try runManaged(
+            gitExe,
+            args: ["submodule", "update", "--init", "third_party/khronos/vulkan-headers", "third_party/volk", "third_party/rapidjson", "third_party/stb/stb"],
+            cwd: graniteDir, env: env, log: log, registerProcess: registerProcess
+        )
+        try prepareDependency(at: elfioDir, url: "https://github.com/serge1/ELFIO.git", pin: elfioPin, gitExe: gitExe, env: env, log: log, registerProcess: registerProcess)
+        try prepareDependency(at: toml11Dir, url: "https://github.com/ToruNiina/toml11.git", pin: toml11Pin, gitExe: gitExe, env: env, log: log, registerProcess: registerProcess)
+
+        let discDir: URL
+        if isAppUpdate {
+            discDir = source.appendingPathComponent("Contents/Resources/data")
+        } else {
+            let importsDir = buildDir.appendingPathComponent("imports")
+            let pyCode = "import sys; sys.path.insert(0, sys.argv[1]); from import_iso import import_iso; print(import_iso(sys.argv[2], sys.argv[3], game=sys.argv[4]))"
+            let out = try runCapture(
+                python,
+                args: ["-c", pyCode, repoRoot.appendingPathComponent("tools/local_build").path, source.path, importsDir.path, profile.key],
+                cwd: repoRoot, env: env
+            )
+            let importedPath = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).last ?? ""
+            discDir = URL(fileURLWithPath: importedPath)
+        }
+
+        let elfURL = discDir.appendingPathComponent(profile.elfName)
+        let isFile2 = (profile.key == "file2")
+        let workDir = isFile2 ? buildDir.appendingPathComponent("file2") : buildDir
+        let projectRoot: URL
+        let runtimeDir: URL
+        let metadataDir: URL
+        let ps2BuildDir = workDir.appendingPathComponent("ps2recomp")
+        let graphicsBuildDir = buildDir.appendingPathComponent("graphics")
+        let generatedDir: URL
+        let configRoot: URL
+
+        if isFile2 {
+            projectRoot = workDir.appendingPathComponent("project")
+            try syncFile2Project(repoRoot: repoRoot, projectDir: projectRoot, ps2Dir: ps2Dir, gitExe: gitExe, env: env, log: log)
+            runtimeDir = projectRoot.appendingPathComponent("third_party/PS2Recomp")
+            metadataDir = repoRoot.appendingPathComponent("recomp/config/file2")
+            configRoot = projectRoot.appendingPathComponent("recomp/config")
+            generatedDir = configRoot.appendingPathComponent("output_file2")
+        } else {
+            projectRoot = repoRoot
+            runtimeDir = ps2Dir
+            metadataDir = repoRoot.appendingPathComponent("recomp/config")
+            configRoot = buildDir.appendingPathComponent("generated")
+            generatedDir = configRoot
+        }
+
+        try runManaged(
+            python,
+            args: [
+                repoRoot.appendingPathComponent("tools/local_build/generate_catalogues.py").path,
+                "--elf", elfURL.path,
+                "--manifest", metadataDir.appendingPathComponent("local_source_catalogues.json").path,
+                "--output", runtimeDir.appendingPathComponent("ps2xRuntime/src/lib/local_source_catalogues").path,
+            ],
+            cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+        )
+
+        var ps2CmakeArgs = [
+            "-Wno-deprecated", "-S", runtimeDir.path, "-B", ps2BuildDir.path, "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release", "-DPS2X_MACOS_METAL_PRESENT=ON",
+            "-DPS2X_BUILD_RECOMP=ON", "-DPS2X_BUILD_RUNTIME=ON",
+            "-DPS2X_BUILD_ANALYZER=OFF", "-DPS2X_BUILD_TEST=OFF", "-DPS2X_BUILD_STUDIO=OFF",
+            "-DFETCHCONTENT_UPDATES_DISCONNECTED=ON",
+            "-DFETCHCONTENT_SOURCE_DIR_ELFIO=\(elfioDir.path)",
+            "-DFETCHCONTENT_SOURCE_DIR_TOML11=\(toml11Dir.path)",
+        ]
+        if isFile2 {
+            ps2CmakeArgs.append(contentsOf: ["-DCMAKE_CXX_FLAGS=-DREO_GAME_FILE2", "-DCMAKE_C_FLAGS=-DREO_GAME_FILE2"])
+        }
+        try runManaged(cmakeExe, args: ps2CmakeArgs, cwd: repoRoot, env: env, log: log, registerProcess: registerProcess)
+        try runManaged(cmakeExe, args: ["--build", ps2BuildDir.path, "--target", "ps2_recomp", "ps2_runtime", "--parallel", "\(options.jobs)"], cwd: repoRoot, env: env, log: log, registerProcess: registerProcess)
+
+        try runManaged(
+            cmakeExe,
+            args: [
+                "-Wno-deprecated", "-S", repoRoot.appendingPathComponent("tools/parallel_gs_check").path,
+                "-B", graphicsBuildDir.path, "-G", "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release", "-DPARALLEL_GS_SOURCE=\(gsDir.path)",
+            ],
+            cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+        )
+        try runManaged(
+            cmakeExe,
+            args: ["--build", graphicsBuildDir.path, "--target", "parallel_gs_check", "macos_present_check", "--parallel", "\(options.jobs)"],
+            cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+        )
+
+        var checkEnv = env
+        checkEnv["GRANITE_VULKAN_LIBRARY"] = moltenDylib.path
+        checkEnv["REO_PARALLEL_GS_DESCRIPTOR_BUFFER"] = "0"
+        if !isFile2 {
+            let controlsDir = buildDir.appendingPathComponent("moltenvk-controls-\(UUID().uuidString)")
+            try fm.createDirectory(at: controlsDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: controlsDir) }
+            try runManaged(graphicsBuildDir.appendingPathComponent("parallel_gs_check").path, args: [controlsDir.path], cwd: repoRoot, env: checkEnv, log: log, registerProcess: registerProcess)
+        }
+
+        let recompilerExe = ps2BuildDir.appendingPathComponent("ps2xRecomp/ps2_recomp")
+        if !fm.fileExists(atPath: generatedDir.path) {
+            try runManaged(
+                python,
+                args: [
+                    repoRoot.appendingPathComponent("tools/local_build/generate_game.py").path,
+                    "--recompiler", recompilerExe.path,
+                    "--disc", discDir.path,
+                    "--metadata", metadataDir.path,
+                    "--output", generatedDir.path,
+                    "--jobs", "\(options.jobs)",
+                    "--game", profile.key,
+                ],
+                cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+            )
+        } else {
+            try verifyGenerationRecord(generatedDir: generatedDir, elfURL: elfURL, recompilerURL: recompilerExe, checkFiles: !isFile2)
+        }
+
+        try runManaged(
+            python,
+            args: [
+                repoRoot.appendingPathComponent("tools/local_build/source_recipes.py").path,
+                "--elf", elfURL.path,
+                "--generated", generatedDir.path,
+                "--plan", metadataDir.appendingPathComponent("local_source_recipes.json").path,
+                "--output", projectRoot.path,
+            ],
+            cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+        )
+
+        if !isFile2 {
+            for linkName in ["output", "output_extra", "output_overlay", "output_ovl"] {
+                try ensureSymlink(at: metadataDir.appendingPathComponent(linkName), to: generatedDir.appendingPathComponent(linkName))
+            }
+        }
+
+        try runManaged(
+            python,
+            args: [
+                repoRoot.appendingPathComponent("tools/local_build/generate_queue_control.py").path,
+                "--elf", elfURL.path,
+                "--plan", metadataDir.appendingPathComponent("local_queue_control.json").path,
+                "--output", projectRoot.appendingPathComponent("tools/parallel_gs_backend/resident_geometry/upstream/queue_control_body.inc").path,
+            ],
+            cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+        )
+
+        let vuDir = workDir.appendingPathComponent("vu")
+        if !fm.fileExists(atPath: vuDir.path) {
+            try runManaged(
+                python,
+                args: [
+                    repoRoot.appendingPathComponent("tools/local_build/reconstruct_vu.py").path,
+                    "--elf", elfURL.path,
+                    "--plan", metadataDir.appendingPathComponent("local_vu_images.json").path,
+                    "--output", vuDir.path,
+                ],
+                cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+            )
+        }
+        let wholeDir = vuDir.appendingPathComponent("whole-registered")
+        if !fm.fileExists(atPath: wholeDir.path) {
+            try runManaged(
+                python,
+                args: [
+                    repoRoot.appendingPathComponent("tools/vu_whole_aot/generate.py").path,
+                    "--collection", vuDir.path,
+                    "--out", wholeDir.path,
+                ],
+                cwd: repoRoot, env: env, log: log, registerProcess: registerProcess
+            )
+        }
+
+        let gameBuildDir = workDir.appendingPathComponent("game")
+        var gameCmakeArgs = [
+            "-S", projectRoot.path, "-B", gameBuildDir.path, "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DPS2RECOMP_BUILD=\(ps2BuildDir.path)",
+            "-DREO_RECOMP_CONFIG_ROOT=\(configRoot.path)",
+            "-DREO_BUILD_GPU_GS=ON",
+            "-DREO_PARALLEL_GS_SOURCE=\(gsDir.path)",
+            "-DREO_PARALLEL_GS_BUILD=\(graphicsBuildDir.path)",
+            "-DREO_RECOMP_PCH=ON",
+            "-DREO_VULKAN_SDK_MIN=1.4.304",
+            "-DREO_VU_SPECIALIZED_SOURCE=\(vuDir.appendingPathComponent("specialized/reo_vu_specialized_generated.cpp").path)",
+            "-DREO_VU_WHOLE_SOURCE=\(wholeDir.appendingPathComponent("reo_vu_whole_registered_generated.cpp").path)",
+        ]
+        if isFile2 {
+            gameCmakeArgs.append(contentsOf: ["-DREO_BUILD_FILE1=OFF", "-DCMAKE_CXX_FLAGS=-DREO_GAME_FILE2", "-DCMAKE_C_FLAGS=-DREO_GAME_FILE2"])
+        }
+        try runManaged(cmakeExe, args: gameCmakeArgs, cwd: repoRoot, env: env, log: log, registerProcess: registerProcess)
+        try runManaged(cmakeExe, args: ["--build", gameBuildDir.path, "--target", profile.binaryName, "--parallel", "\(options.jobs)"], cwd: repoRoot, env: env, log: log, registerProcess: registerProcess)
+
+        try runManaged(
+            graphicsBuildDir.appendingPathComponent("macos_present_check").path,
+            args: [gameBuildDir.appendingPathComponent("recomp/reo-gpu-present").path],
+            cwd: repoRoot, env: checkEnv, log: log, registerProcess: registerProcess
+        )
+
+        let builtExe = gameBuildDir.appendingPathComponent("recomp/\(profile.binaryName)")
         let recordURL = buildDir.appendingPathComponent("macos-build.json")
-        let recordData = try Data(contentsOf: recordURL)
-        guard let record = try JSONSerialization.jsonObject(with: recordData) as? [String: Any] else {
-            throw CompilerError.message("Invalid macos-build.json")
+        var record: [String: Any] = (try? Data(contentsOf: recordURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? ["format": 1]
+        if isFile2 {
+            record["file2Iso"] = isAppUpdate ? "" : source.path
+            record["file2Data"] = discDir.path
+            record["file2Executable"] = builtExe.path
+            record["file2GameplayValidated"] = false
+        } else {
+            record["iso"] = isAppUpdate ? "" : source.path
+            record["data"] = discDir.path
+            record["executable"] = builtExe.path
+            record["gameplayValidated"] = false
+            record["performanceMeasured"] = false
         }
-
-        let exeKey = profile.key == "file1" ? "executable" : "file2Executable"
-        let dataKey = profile.key == "file1" ? "data" : "file2Data"
-        guard let exeStr = record[exeKey] as? String, let dataStr = record[dataKey] as? String else {
-            throw CompilerError.message("Missing build output keys in macos-build.json")
-        }
+        let recordBytes = try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys])
+        try recordBytes.write(to: recordURL)
 
         return try packageApp(
             profile: profile,
             repoRoot: repoRoot,
-            executable: URL(fileURLWithPath: exeStr),
-            dataDir: URL(fileURLWithPath: dataStr),
+            executable: builtExe,
+            dataDir: discDir,
             moltenDylib: moltenDylib,
             options: options,
             log: log

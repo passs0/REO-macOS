@@ -15,6 +15,8 @@
 #include <vector>
 
 struct GSRegisters;
+class PS2Runtime;class GS;
+#define PS2_RUNTIME_HAS_GS_SOUND_RAM_PROFILE 1
 
 namespace gs_backend_bridge {
 enum class Choice { Software, Parallel };
@@ -96,13 +98,24 @@ public:
     // cancellation or stop (never by omission of execution).
     virtual size_t heldGifBytes() const noexcept { return 0u; }
     virtual size_t heldGifCount() const noexcept { return 0u; }
+    // Display rate above the guest vblank (REO_DISPLAY_RATE): present the last displayed
+    // image again between vblanks. The presenter treats it as a repeat (camera warp).
+    // Returns false when nothing was presented. Serialized like every other call.
+    virtual bool presentRepeat() { return false; }
 };
 using Factory = std::function<std::unique_ptr<Backend>()>;
+enum class SoundRamProfileStatusV1:std::uint8_t;
+using SoundRamProfileProbeV1=bool (*)(Backend&) noexcept;
+class FactorySnapshotV1;class SoundRamSelectionLeaseV1;
+struct SoundRamProfileIdentityV1;struct SoundRamProfileResultV1;
 class Route {
 public:
     ~Route() { stop(); }
     bool start(Choice choice, const Init&, Factory factory, std::string& reason);
     void stop() noexcept;
+    // Explicit recoverable control, before any selected backend effect.
+    SoundRamProfileStatusV1 tryStopV1() noexcept;
+    bool startRegisteredV1(Choice,const Init&,FactorySnapshotV1,std::string&);
     State state() const;
     bool accelerated() const { return state() == State::Accelerated; }
     std::string failure() const;
@@ -115,6 +128,7 @@ public:
     bool readTransfer(uint8_t*, uint32_t maxBytes, uint32_t& count);
     bool clear(uint32_t context, uint32_t rgba, bool active, bool& result);
     bool flush();
+    bool presentRepeat(bool& presented);
     bool residentFirstEntry(const std::shared_ptr<const reo_parent_natural::ColdEntry>&);
     bool residentParentControl(const std::function<void(reo_parent_natural::ControlTarget&)>&);
     bool residentEnqueue(const reo_resident_live::Batch&);
@@ -132,6 +146,15 @@ public:
     // non-accelerated backend; a failed backend's regular contract applies.
     void heldReport(size_t& bytes, size_t& items);
 private:
+    friend class SoundRamSelectionLeaseV1;
+    friend SoundRamProfileResultV1 acquireSoundRamProfileBeforeRunV1(PS2Runtime&) noexcept;
+    SoundRamProfileResultV1 acquireProfileV1(SoundRamProfileIdentityV1,std::uint64_t=0) noexcept;
+    SoundRamProfileStatusV1 reserveProfileControlV1(bool,std::uint64_t);
+    void finishProfileControlV1(std::uint64_t,SoundRamProfileProbeV1) noexcept;
+    bool startProfileV1(Choice,const Init&,Factory,std::uint64_t,SoundRamProfileProbeV1,std::string&);
+    // Protected by short factory registry metadata lock, never held over GPU.
+    std::uint64_t profilePinsV1_{},profileIncarnationV1_{},profileFactoryGenerationV1_{};
+    bool profileTransitionV1_{};SoundRamProfileProbeV1 profileProbeV1_{};
     template<class F> bool execute(F&& fn) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == State::Failed) throw std::runtime_error(error_);

@@ -51,6 +51,7 @@ std::atomic<uint32_t> g_gifSubmitsByPath[4];
 
 void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
 {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!data || sizeBytes < 16 || !m_processFn)
         return;
 
@@ -94,6 +95,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
 
 void GifArbiter::drain()
 {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_processFn)
         return;
     if(reo_resident_live::drainSidecar(*this,m_queue,m_processFn))return;
