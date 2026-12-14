@@ -49,7 +49,7 @@ Or build or update an existing `.app` from the command line:
 # Optional flags: --modern-controls | --resolution 2 | --cover "/path/to/art.jpg" | -o ~/Desktop
 ```
 
-*(Pass `--install-deps` if you want the compiler script to install Homebrew dependencies automatically.)*
+*(Pass `--install-deps` if you want the compiler script to install Homebrew dependencies automatically. CMake also auto-detects Homebrew `vulkan-headers` and `molten-vk` paths on both Apple Silicon (`/opt/homebrew/opt`) and Intel (`/usr/local/opt`) Macs.)*
 
 ## Controls & Shortcuts
 

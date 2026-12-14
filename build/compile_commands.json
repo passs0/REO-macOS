@@ -1,0 +1,194 @@
+[
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/src -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o CMakeFiles/reo.dir/src/main.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/src/main.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/src/main.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/CMakeFiles/reo.dir/src/main.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/src -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o CMakeFiles/reo.dir/src/config.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/src/config.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/src/config.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/CMakeFiles/reo.dir/src/config.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/cc -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/src -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -arch arm64 -o CMakeFiles/reo.dir/tools/gs_dump_replay/stb_image_write_impl.c.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/stb_image_write_impl.c",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/stb_image_write_impl.c",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/CMakeFiles/reo.dir/tools/gs_dump_replay/stb_image_write_impl.c.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/CMakeFiles/reo_display_sync_check.dir/parallel_gs_backend/display_sync_check.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/parallel_gs_backend/display_sync_check.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/parallel_gs_backend/display_sync_check.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/CMakeFiles/reo_display_sync_check.dir/parallel_gs_backend/display_sync_check.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/iso_extract/CMakeFiles/reo-extract.dir/main.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/iso_extract/main.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/iso_extract/main.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/iso_extract/CMakeFiles/reo-extract.dir/main.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/iso_extract/CMakeFiles/reo-extract.dir/iso9660.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/iso_extract/iso9660.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/iso_extract/iso9660.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/iso_extract/CMakeFiles/reo-extract.dir/iso9660.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/elf_analyze/CMakeFiles/reo-elfinfo.dir/main.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/elf_analyze/main.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/elf_analyze/main.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/elf_analyze/CMakeFiles/reo-elfinfo.dir/main.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/gs_dump_replay/CMakeFiles/reo-gs-replay.dir/main.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/main.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/main.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/gs_dump_replay/CMakeFiles/reo-gs-replay.dir/main.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/cc -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -arch arm64 -o tools/gs_dump_replay/CMakeFiles/reo-gs-replay.dir/stb_image_write_impl.c.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/stb_image_write_impl.c",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/stb_image_write_impl.c",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/gs_dump_replay/CMakeFiles/reo-gs-replay.dir/stb_image_write_impl.c.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/gs_dump_replay/CMakeFiles/reo-gs-replay.dir/__/__/runtime/gs/gs_renderer.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/gs/gs_renderer.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/gs/gs_renderer.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/gs_dump_replay/CMakeFiles/reo-gs-replay.dir/__/__/runtime/gs/gs_renderer.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -Os -DNDEBUG -std=gnu++20 -arch arm64 -o tools/gs_dump_replay/CMakeFiles/reo-gs-gen-test.dir/gen_test_dump.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/gen_test_dump.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/tools/gs_dump_replay/gen_test_dump.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/tools/gs_dump_replay/CMakeFiles/reo-gs-gen-test.dir/gen_test_dump.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/core/context.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/core/context.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/core/context.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/core/context.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/core/memory.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/core/memory.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/core/memory.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/core/memory.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/core/syscall.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/core/syscall.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/core/syscall.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/core/syscall.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/gs/gs_renderer.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/gs/gs_renderer.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/gs/gs_renderer.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/gs/gs_renderer.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/spu2/spu2.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/spu2/spu2.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/spu2/spu2.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/spu2/spu2.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/vu/vu_interpreter.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/vu/vu_interpreter.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/vu/vu_interpreter.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/vu/vu_interpreter.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/iop/iop_hle.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/iop/iop_hle.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/iop/iop_hle.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/iop/iop_hle.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/input/input.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/input/input.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/input/input.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/input/input.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/cdvd/cdvd.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/cdvd/cdvd.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/cdvd/cdvd.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/cdvd/cdvd.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -DREO_HAS_VULKAN -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime -isystem /opt/homebrew/opt/vulkan-headers/include -Os -DNDEBUG -std=gnu++20 -arch arm64 -o runtime/CMakeFiles/reo_runtime.dir/timer/timer.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/timer/timer.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/runtime/timer/timer.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/runtime/CMakeFiles/reo_runtime.dir/timer/timer.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network -Os -DNDEBUG -std=gnu++20 -arch arm64 -o network/CMakeFiles/reo_network.dir/snap_client/snap_protocol.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/network/snap_client/snap_protocol.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network/snap_client/snap_protocol.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/network/CMakeFiles/reo_network.dir/snap_client/snap_protocol.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network -Os -DNDEBUG -std=gnu++20 -arch arm64 -o network/CMakeFiles/reo_network.dir/dnas/dnas_bypass.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/network/dnas/dnas_bypass.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network/dnas/dnas_bypass.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/network/CMakeFiles/reo_network.dir/dnas/dnas_bypass.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network -Os -DNDEBUG -std=gnu++20 -arch arm64 -o network/CMakeFiles/reo_network.dir/lobby/lobby_client.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/network/lobby/lobby_client.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/network/lobby/lobby_client.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/network/CMakeFiles/reo_network.dir/lobby/lobby_client.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o media/CMakeFiles/reo_media.dir/adx/adx_decoder.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/media/adx/adx_decoder.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media/adx/adx_decoder.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/media/CMakeFiles/reo_media.dir/adx/adx_decoder.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o media/CMakeFiles/reo_media.dir/sofdec/sofdec_decoder.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/media/sofdec/sofdec_decoder.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media/sofdec/sofdec_decoder.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/media/CMakeFiles/reo_media.dir/sofdec/sofdec_decoder.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o media/CMakeFiles/reo_media.dir/tim2/tim2_loader.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/media/tim2/tim2_loader.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media/tim2/tim2_loader.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/media/CMakeFiles/reo_media.dir/tim2/tim2_loader.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o game/CMakeFiles/reo_game.dir/formats/nbd_parser.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/nbd_parser.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/nbd_parser.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/game/CMakeFiles/reo_game.dir/formats/nbd_parser.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o game/CMakeFiles/reo_game.dir/formats/amo_parser.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/amo_parser.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/amo_parser.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/game/CMakeFiles/reo_game.dir/formats/amo_parser.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o game/CMakeFiles/reo_game.dir/formats/nbd_renderer.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/nbd_renderer.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/nbd_renderer.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/game/CMakeFiles/reo_game.dir/formats/nbd_renderer.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o game/CMakeFiles/reo_game.dir/formats/rdt_parser.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/rdt_parser.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/rdt_parser.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/game/CMakeFiles/reo_game.dir/formats/rdt_parser.cpp.o"
+},
+{
+  "directory": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build",
+  "command": "/usr/bin/c++ -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game -I/Users/pascal/.gemini/antigravity/scratch/REO-macOS/media -Os -DNDEBUG -std=gnu++20 -arch arm64 -o game/CMakeFiles/reo_game.dir/formats/afs_archive.cpp.o -c /Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/afs_archive.cpp",
+  "file": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/game/formats/afs_archive.cpp",
+  "output": "/Users/pascal/.gemini/antigravity/scratch/REO-macOS/build/game/CMakeFiles/reo_game.dir/formats/afs_archive.cpp.o"
+}
+]
