@@ -39,6 +39,16 @@ endif()
 
 # Find packages
 if(REO_USE_VULKAN)
+    if(APPLE)
+        foreach(_hb_prefix "/opt/homebrew/opt" "/usr/local/opt")
+            if(NOT Vulkan_INCLUDE_DIR AND EXISTS "${_hb_prefix}/vulkan-headers/include/vulkan/vulkan.h")
+                set(Vulkan_INCLUDE_DIR "${_hb_prefix}/vulkan-headers/include")
+            endif()
+            if(NOT Vulkan_LIBRARY AND EXISTS "${_hb_prefix}/molten-vk/lib/libMoltenVK.dylib")
+                set(Vulkan_LIBRARY "${_hb_prefix}/molten-vk/lib/libMoltenVK.dylib")
+            endif()
+        endforeach()
+    endif()
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)
         message(STATUS "Vulkan found: ${Vulkan_INCLUDE_DIRS}")
@@ -82,6 +92,7 @@ add_subdirectory(recomp)
 add_executable(reo
     src/main.cpp
     src/config.cpp
+    tools/gs_dump_replay/stb_image_write_impl.c
 )
 
 target_link_libraries(reo PRIVATE

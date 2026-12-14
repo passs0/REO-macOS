@@ -9,4 +9,5 @@ add_library(reo_game STATIC
 target_include_directories(reo_game PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/media
 )
